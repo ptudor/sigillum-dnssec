@@ -9,6 +9,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -136,6 +137,20 @@ func (h *hookTrace) waitStarts(t *testing.T, n int) {
 	t.Fatalf("expected %d hook start(s) within 5s, got %d", n, h.starts(t, ""))
 }
 
+// steadyLifetimes gives a test configuration the default signature and key
+// lifetimes in place of the fixture's few-second ones. The tests here count
+// hook invocations per publication generation. With the short lifetimes a
+// run that lasts two seconds, which the race detector on a busy machine makes
+// ordinary, has the daemon refresh its signatures, and one that lasts three
+// starts a ZSK rollover: either is a new generation, deployed at once, that
+// the test did not ask for.
+func steadyLifetimes(cfg *config.Config) {
+	d := config.DefaultConfig().DNSSEC
+	cfg.DNSSEC.KSKLifetime, cfg.DNSSEC.ZSKLifetime = d.KSKLifetime, d.ZSKLifetime
+	cfg.DNSSEC.SignatureValidity, cfg.DNSSEC.SignatureRefresh = d.SignatureValidity, d.SignatureRefresh
+	cfg.DNSSEC.RolloverPrepublish, cfg.DNSSEC.RolloverSwitch = d.RolloverPrepublish, d.RolloverSwitch
+}
+
 func setHookConcurrency(t *testing.T, n int) {
 	t.Helper()
 	orig := hookMaxConcurrent
@@ -148,6 +163,7 @@ func multiZoneDaemon(t *testing.T, n int) (*Daemon, *config.Config, *statepkg.St
 	t.Helper()
 	dataDir := t.TempDir()
 	cfg := dnssectest.Config(t, dataDir)
+	steadyLifetimes(cfg)
 	cfg.LoadedAt = time.Now().UTC()
 	for _, dir := range []string{cfg.KeysDir(), cfg.OutputDir} {
 		if err := signerpkg.EnsureDir(dir); err != nil {
@@ -184,7 +200,7 @@ func multiZoneDaemon(t *testing.T, n int) (*Daemon, *config.Config, *statepkg.St
 func TestRDAYBLUEX018_SingleFlightPerGeneration(t *testing.T) {
 	for _, coalesce := range []bool{false, true} {
 		t.Run(fmt.Sprintf("coalesce=%v", coalesce), func(t *testing.T) {
-			d, cfg, state, domain := signableZoneDaemon(t)
+			d, cfg, state, domain := signableZoneDaemon(t, steadyLifetimes)
 			cfg.LoadedAt = time.Now().UTC()
 			tr := newHookTrace(t, true)
 			cfg.Hooks.PostSignCmd = tr.cmd(0, 0)
@@ -243,49 +259,90 @@ func TestRDAYBLUEX018_ConcurrencyBound(t *testing.T) {
 	}
 }
 
+// hookClock is a clock the test moves by hand. The dispatcher reads it when it
+// accepts work and, on a worker goroutine, when a hook completes.
+type hookClock struct {
+	mu  sync.Mutex
+	now time.Time
+}
+
+func (c *hookClock) Now() time.Time {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.now
+}
+
+func (c *hookClock) advance(d time.Duration) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.now = c.now.Add(d)
+}
+
 // A failed generation is retried only after it completed AND its backoff
 // elapsed; a changed hook command is retried at once.
+//
+// Nothing here waits for time to pass. The retry schedule runs on the
+// dispatcher's clock, which the test moves itself, and the zone's lifetimes
+// are long, so the retry schedule is the only thing that can start a hook:
+// each boundary is checked at its exact instant however long the machine
+// takes over a signing cycle or a hook process.
 func TestRDAYBLUEX018_FailureRetriesAfterBackoff(t *testing.T) {
-	d, cfg, state, domain := signableZoneDaemon(t)
+	d, cfg, state, domain := signableZoneDaemon(t, steadyLifetimes)
 	cfg.LoadedAt = time.Now().UTC()
-	cfg.PollInterval = config.Duration{Duration: 400 * time.Millisecond} // backoff base
+	base := cfg.PollInterval.Duration // the first retry delay
+	if base <= 0 {
+		t.Fatalf("the test configuration has no poll interval: %s", base)
+	}
+	clock := &hookClock{now: time.Now()}
+	d.hooks.now = clock.Now
 	tr := newHookTrace(t, false)
 	cfg.Hooks.PostSignCmd = tr.cmd(1, 0)
 
-	d.signAllZones() // attempt 1 fails
-	d.hookWG.Wait()
-	if n := tr.starts(t, ""); n != 1 {
+	// cycle runs one daemon cycle and every hook it launched to completion,
+	// and returns how many hook invocations there have been so far.
+	cycle := func() int {
+		t.Helper()
+		d.signAllZones()
+		d.hookWG.Wait()
+		return tr.starts(t, "")
+	}
+
+	if n := cycle(); n != 1 { // attempt 1 fails
 		t.Fatalf("first attempt expected, got %d", n)
 	}
 	if !state.GetZone(domain).PendingPublication || !hasErrorPrefix(state.GetZone(domain).Errors, statepkg.OpDeployment) {
 		t.Fatal("the failure must leave the zone pending with a deployment error")
 	}
-	// Immediately again: within the backoff, no retry.
-	d.signAllZones()
-	d.hookWG.Wait()
-	if n := tr.starts(t, ""); n != 1 {
+	// Inside the backoff window, up to its last instant: no retry.
+	if n := cycle(); n != 1 {
 		t.Fatalf("a retry inside the backoff window must not start, got %d starts", n)
 	}
-	// After the base backoff: attempt 2.
-	time.Sleep(450 * time.Millisecond)
-	d.signAllZones()
-	d.hookWG.Wait()
-	if n := tr.starts(t, ""); n != 2 {
+	clock.advance(base - time.Nanosecond)
+	if n := cycle(); n != 1 {
+		t.Fatalf("a retry at the last instant of the backoff window must not start, got %d starts", n)
+	}
+	// The window has passed: attempt 2, which fails as well.
+	clock.advance(time.Nanosecond)
+	if n := cycle(); n != 2 {
 		t.Fatalf("after the backoff the generation is retried once, got %d starts", n)
 	}
-	// Backoff doubled: 450 ms later is still inside the 800 ms window.
-	time.Sleep(450 * time.Millisecond)
-	d.signAllZones()
-	d.hookWG.Wait()
-	if n := tr.starts(t, ""); n != 2 {
-		t.Fatalf("the doubled backoff must still hold, got %d starts", n)
+	// The backoff doubled: the first delay is no longer enough.
+	clock.advance(base)
+	if n := cycle(); n != 2 {
+		t.Fatalf("the doubled backoff must still hold after one base delay, got %d starts", n)
 	}
-	// The operator fixes the hook: a changed command is retried at once and
-	// confirms.
+	clock.advance(base - time.Nanosecond)
+	if n := cycle(); n != 2 {
+		t.Fatalf("a retry at the last instant of the doubled backoff window must not start, got %d starts", n)
+	}
+	clock.advance(time.Nanosecond)
+	if n := cycle(); n != 3 {
+		t.Fatalf("after the doubled backoff the generation is retried once, got %d starts", n)
+	}
+	// The operator fixes the hook: a changed command is retried at once,
+	// well inside the window the third failure opened, and confirms.
 	cfg.Hooks.PostSignCmd = tr.cmd(0, 0)
-	d.signAllZones()
-	d.hookWG.Wait()
-	if n := tr.starts(t, ""); n != 3 {
+	if n := cycle(); n != 4 {
 		t.Fatalf("a changed hook command must be retried immediately, got %d starts", n)
 	}
 	if zs := state.GetZone(domain); zs.PendingPublication || hasErrorPrefix(zs.Errors, statepkg.OpDeployment) {

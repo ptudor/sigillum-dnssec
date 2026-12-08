@@ -18,10 +18,15 @@ import (
 )
 
 // signableZoneDaemon builds a daemon with one real, key-backed, signable zone.
-func signableZoneDaemon(t *testing.T) (*Daemon, *config.Config, *statepkg.State, string) {
+// Each adjust function may change the configuration before any key is
+// generated.
+func signableZoneDaemon(t *testing.T, adjust ...func(*config.Config)) (*Daemon, *config.Config, *statepkg.State, string) {
 	t.Helper()
 	dataDir := t.TempDir()
 	cfg := dnssectest.Config(t, dataDir)
+	for _, f := range adjust {
+		f(cfg)
+	}
 	domain := "lifecycle.example."
 	zone := `$ORIGIN lifecycle.example.
 $TTL 3600

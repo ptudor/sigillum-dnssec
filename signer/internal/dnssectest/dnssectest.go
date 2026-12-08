@@ -19,6 +19,14 @@ import (
 // Config returns a fast, in-tempdir *config.Config suitable for signing tests:
 // short lifetimes/validities so rollover and refresh paths trigger quickly, and
 // loopback-only web/health listeners. dataDir roots the signed/keys/state tree.
+//
+// The short lifetimes run on the wall clock. A daemon cycle that starts two
+// seconds after a zone was signed refreshes its signatures, and one that
+// starts three seconds after its keys were generated begins a ZSK rollover;
+// both are easily reached under the race detector on a busy machine. A test
+// that needs the zone to hold still while it runs several cycles, such as one
+// that counts deployments, must replace the lifetimes before generating keys
+// (steadyLifetimes in the root package's hook dispatch tests does).
 func Config(t *testing.T, dataDir string) *config.Config {
 	t.Helper()
 	return &config.Config{
