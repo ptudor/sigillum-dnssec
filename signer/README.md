@@ -543,7 +543,7 @@ Access at `http://127.0.0.1:8053` (or your configured address). For public acces
 
 | Algorithm | Config Value | Notes |
 |-----------|--------------|-------|
-| ED25519 | `ED25519` | Recommended, smallest signatures |
+| ED25519 | `ED25519` | Default, widely validated, smallest signatures |
 | ECDSA P-256 | `ECDSAP256SHA256` | Wide registrar support |
 | ECDSA P-384 | `ECDSAP384SHA384` | Higher security margin |
 | RSA/SHA-256 | `RSASHA256` | For zones taken over from other signers, or registrars that accept nothing else; new keys are 2048-bit |

@@ -6,23 +6,63 @@ number 18 (mnemonic `MLDSA44`).
 - The **validator** verifies it like any other algorithm and, for zones that
   use it, reports how each kind of resolver sees the zone.
 - The **signer** can generate, sign with, import and roll to and from it. It
-  is opt-in. ED25519 stays the default and stays the recommendation.
+  is opt-in. ED25519 stays the default. Use ML-DSA-44 on a dedicated public
+  test zone now; do not replace a production zone's classical signing with it
+  alone.
 
 This page explains what that buys, what it costs, and how to use it. It
 describes the situation in December 2026; the standard and its deployment are
 moving, so dated statements are marked as such.
 
-## Should a production zone use it today?
+## What should a production zone do today?
 
-For most zones, not yet.
+Do not switch an existing production zone to ML-DSA-44 alone. Do start public
+testing now, and plan to add post-quantum signing alongside classical signing.
 
-DNSSEC signatures authenticate data; they hide nothing. Nobody can record
-today's signatures and profit from breaking them later, because a signature is
-worthless once it has expired. The risk a quantum computer poses to DNSSEC
-starts on the day one can forge a signature inside its validity window, and
-not before. A zone therefore gains no protection today from switching early.
+### December 2026 changed the urgency
 
-Switching does cost something today:
+On December 2, the
+[NSA called for an immediate acceleration of post-quantum migration](https://www.nsa.gov/Press-Room/Press-Releases-Statements/Press-Release-View/Article/4662430/nsa-advises-immediate-transition-to-post-quantum-cryptography-to-protect-nation/).
+On December 5,
+[OpenAI and Anthropic said](https://openai.com/index/joint-statement-recent-advances-cryptography/)
+that their unreleased models had found weaknesses in some classical
+cryptography and moved their own migration forward. They also said the
+findings do not affect NIST's post-quantum standards and are not an immediate
+public threat. The UK's
+[NCSC separately assessed](https://www.ncsc.gov.uk/sites/default/files/2026-12/NCSC-statement-on-recent-post-quantum-cryptography-research_0.pdf)
+that the newly published lattice work does not threaten ML-KEM or ML-DSA.
+OpenSSH-current now
+[prefers its hybrid ML-DSA-44/Ed25519 signature](https://marc.info/?l=openbsd-cvs&m=179629067868097&w=2)
+ahead of classical signatures.
+
+Those events shorten the reasonable preparation timeline. They do not change
+one important difference between DNSSEC and encrypted traffic: DNSSEC
+authenticates public data and provides no confidentiality. A captured RRSIG
+cannot be used to validate a later forgery after it expires, so the
+"harvest now, decrypt later" risk driving urgent encryption migrations does
+not apply to DNSSEC signatures. The relevant risk is that an unexpected
+cryptanalytic advance leaves too little time to deploy a replacement before
+real-time forgeries become practical.
+
+The practical response for this release is:
+
+1. Keep production zones on a widely validated classical algorithm unless
+   the consequences below are acceptable.
+2. Run a stable public ML-DSA-44 test zone now. A classically signed parent
+   can publish the test child's algorithm 18 DS, giving capable validators a
+   complete chain without requiring the registry to accept algorithm 18 for
+   the parent.
+3. Verify authoritative TCP service, registrar capabilities, monitoring,
+   signing time, and operational recovery before an emergency forces the
+   migration.
+4. Move production zones to permanent classical-plus-post-quantum signing when
+   that mode is available. Sigillum 1.3.0 supports both algorithms during a
+   rollover, but not as a permanent steady state.
+
+### Why ML-DSA-44-only remains a bad production default
+
+Replacing classical signing rather than augmenting it has three immediate
+costs:
 
 - **Most resolvers do not validate it yet.** A validator that does not
   implement an algorithm treats a zone signed only with that algorithm as
@@ -36,10 +76,10 @@ Switching does cost something today:
 - **The parent has to accept the DS record.** Registries and registrars
   commonly accept only a list of algorithm numbers they know.
 
-What is worth doing now is getting ready: run a test zone, confirm your
-nameservers answer over TCP at this size, find out whether your registrar
-takes an algorithm 18 DS record. The signer's algorithm rollover is the path a
-production zone takes when the time comes, and it works today.
+A dedicated test child avoids putting primary names behind those tradeoffs
+while proving that the implementation works through a real DNS delegation.
+The signer's algorithm rollover remains the migration path for a production
+zone once a permanent dual-signing steady state is available.
 
 ## Where the standard stands
 

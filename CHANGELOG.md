@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 1.3.0 — 2026-12-08
 
 Post-quantum DNSSEC: ML-DSA-44, algorithm 18 (`MLDSA44`), in both programs.
 [docs/post-quantum.md](docs/post-quantum.md) explains what it costs a zone
@@ -36,6 +36,11 @@ today and how to use it.
   `make check-shared` (run by `make test` and CI) fails when they differ. CI
   gains an `mldsa-interop` job in which dnspython verifies zones the signer
   produced and the signer takes over keys and zones dnspython produced.
+- Post-quantum guidance reflects the December 2026 call to accelerate
+  migration: deploy a dedicated public ML-DSA-44 test zone now, keep primary
+  names on a widely validated classical algorithm in this release, and move
+  them to permanent classical-plus-post-quantum signing when that mode is
+  available.
 
 - Signer: a letter written as a decimal escape in a domain name inside a
   record's data (`\077ail.example.com.` as an MX target, for example) was

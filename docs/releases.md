@@ -30,12 +30,13 @@ use a new version for corrected public artifacts.
 
 ## Public releases
 
-[Sigillum v1.2.0](https://github.com/ptudor/sigillum-dnssec/releases/tag/v1.2.0)
-fixes DNSKEY propagation during rollover, validation trust boundaries, and
-package upgrades, and refreshes dependencies; see its
-[release notes](release-notes/v1.2.0.md). The [1.1.1 notes](release-notes/v1.1.1.md)
-cover signed packages, and the [1.1.0 notes](release-notes/v1.1.0.md) describe
-key-directory takeover and RSA signing.
+[Sigillum v1.3.0](https://github.com/ptudor/sigillum-dnssec/releases/tag/v1.3.0)
+adds opt-in ML-DSA-44 signing and validation, uses resolver-sized DNS transport,
+and fixes canonical signing and rare key-generation failures; see its
+[release notes](release-notes/v1.3.0.md). The [1.2.0 notes](release-notes/v1.2.0.md)
+cover rollover propagation, validation trust boundaries, and package upgrades;
+the [1.1.1 notes](release-notes/v1.1.1.md) cover signed packages, and the
+[1.1.0 notes](release-notes/v1.1.0.md) describe key-directory takeover and RSA signing.
 The [1.0.0 notes](release-notes/v1.0.0.md) describe the first public release.
 Development snapshots are available from successful
 [CI runs](https://github.com/ptudor/sigillum-dnssec/actions/workflows/ci.yml).
