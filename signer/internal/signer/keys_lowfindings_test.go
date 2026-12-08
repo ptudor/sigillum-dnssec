@@ -13,7 +13,9 @@ import (
 )
 
 // TestExistingKeyTags (R-029): the collision set includes the live KSK/ZSK tags
-// and any backed-up key file's tag, and tagInUse reports membership.
+// and any backed-up key file's tag, and a generated key tag must additionally
+// be non-zero. The signing backend rejects tag zero, and state reserves it for
+// an unset key identity.
 func TestExistingKeyTags(t *testing.T) {
 	dataDir := t.TempDir()
 	cfg := dnssectest.Config(t, dataDir)
@@ -52,6 +54,15 @@ func TestExistingKeyTags(t *testing.T) {
 	}
 	if tagInUse(free, tags) {
 		t.Errorf("free tag %d must not be reported in use", free)
+	}
+	if keyTagAvailable(0, tags) {
+		t.Error("key tag zero must never be installed")
+	}
+	if !keyTagAvailable(free, tags) {
+		t.Errorf("free non-zero tag %d must be available", free)
+	}
+	if keyTagAvailable(ksk.ID, tags) {
+		t.Errorf("existing tag %d must not be available", ksk.ID)
 	}
 }
 

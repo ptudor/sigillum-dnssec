@@ -50,6 +50,10 @@ today and how to use it.
   and `internal/fsutil` carries a build constraint, so a Windows build stops
   with one message, "build constraints exclude all Go files". Nothing changes
   on Linux, FreeBSD or macOS (RM51X-035).
+- Signer: generated keys whose rare 16-bit key tag is zero are discarded and
+  regenerated. The classical signing backend rejects tag zero, so previously
+  such a key could make initial signing fail with `dns: bad key` even though
+  the generator and its tests require non-zero key identities.
 
 - Build both services with Go 1.27.4 and update `golang.org/x/net` to
   v0.62.0, addressing the standard-library and network-module advisories

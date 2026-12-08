@@ -103,8 +103,8 @@ func keyRole(isKSK bool) string {
 	return "zsk"
 }
 
-// generateKeyMaterial mints a key pair with a key tag unused by the zone and
-// returns it together with its KeyState. Nothing is written to disk.
+// generateKeyMaterial mints a key pair with a non-zero key tag unused by the
+// zone and returns it together with its KeyState. Nothing is written to disk.
 func (kg *KeyGenerator) generateKeyMaterial(domain string, isKSK bool, algorithmOverride string) (*dns.DNSKEY, []byte, *statepkg.KeyState, error) {
 	algorithm := algorithmOverride
 	if algorithm == "" {
@@ -124,12 +124,14 @@ func (kg *KeyGenerator) generateKeyMaterial(domain string, isKSK bool, algorithm
 
 	slog.Info("[KEY] Generating key", "domain", domain, "type", keyType, "algorithm", algorithm)
 
-	// Regenerate on a key-tag collision (bounded). A 16-bit key tag is not unique
-	// (RFC 4034 App. B); a collision with the zone's current keys or a backed-up
-	// key would corrupt rollover identity (OldKeyID == NewKeyID), clobber a
-	// backup file named by tag, and make Dynadot's upsert-by-key_tag replace the
-	// old DS instead of adding — so mint a fresh key until the tag is unused
-	// (R-029). ~1/65536 per generation, so this loop almost never iterates.
+	// Regenerate on a key-tag collision or tag zero (bounded). A 16-bit key tag
+	// is not unique (RFC 4034 App. B); a collision with the zone's current keys
+	// or a backed-up key would corrupt rollover identity (OldKeyID == NewKeyID),
+	// clobber a backup file named by tag, and make Dynadot's upsert-by-key_tag
+	// replace the old DS instead of adding. Tag zero is a valid DNSSEC key tag,
+	// but the DNS signing library rejects it and the signer's state uses zero as
+	// the unset key identity. Mint a fresh key until the tag is usable (R-029).
+	// Either case is about a 1/65536 event, so this loop almost never iterates.
 	existingTags := kg.existingKeyTags(domain)
 	const maxTagAttempts = 10
 	var dnskey *dns.DNSKEY
@@ -142,7 +144,7 @@ func (kg *KeyGenerator) generateKeyMaterial(domain string, isKSK bool, algorithm
 			return nil, nil, nil, fmt.Errorf("generating %s: %w", keyType, err)
 		}
 		keyTag = dnskey.KeyTag()
-		if !tagInUse(keyTag, existingTags) {
+		if keyTagAvailable(keyTag, existingTags) {
 			break
 		}
 		if attempt >= maxTagAttempts {
@@ -151,10 +153,10 @@ func (kg *KeyGenerator) generateKeyMaterial(domain string, isKSK bool, algorithm
 			// replace the old DS. Rather than install that unsafe key (the previous
 			// warn+break), fail closed and leave every live/backup key and state
 			// entry unchanged — no files have been written yet at this point.
-			return nil, nil, nil, fmt.Errorf("could not generate a %s for %q with a unique key tag after %d attempts (last colliding tag %d); aborting without changing any key or state",
+			return nil, nil, nil, fmt.Errorf("could not generate a %s for %q with a unique non-zero key tag after %d attempts (last unusable tag %d); aborting without changing any key or state",
 				keyType, domain, attempt, keyTag)
 		}
-		slog.Debug("[KEY] regenerating on key-tag collision",
+		slog.Debug("[KEY] regenerating on unusable key tag",
 			"domain", domain, "type", keyType, "tag", keyTag, "attempt", attempt)
 	}
 
@@ -172,6 +174,14 @@ func (kg *KeyGenerator) generateKeyMaterial(domain string, isKSK bool, algorithm
 // Pure so it can be unit-tested (R-029); the set is built by existingKeyTags.
 func tagInUse(keyTag uint16, existingTags map[uint16]bool) bool {
 	return existingTags[keyTag]
+}
+
+// keyTagAvailable reports whether a newly generated key can use keyTag. Zero
+// is reserved as the signer's unset key identity and is rejected by the DNS
+// library's signing path; every other tag is available when the zone does not
+// already use it.
+func keyTagAvailable(keyTag uint16, existingTags map[uint16]bool) bool {
+	return keyTag != 0 && !tagInUse(keyTag, existingTags)
 }
 
 // existingKeyTags collects every key tag currently in use for a domain: the tags
