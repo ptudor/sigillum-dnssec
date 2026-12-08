@@ -933,6 +933,13 @@ func TestAlgorithmRolloverCancel_RetiresTheGeneratedPair(t *testing.T) {
 			if r == nil || r.Type != "parallel" || r.State != statepkg.ParallelRolloverStateDSRemoval || r.OldKeyID != newKSK || r.OldZSKID != newZSK || r.OldAlgorithm != "MLDSA44" {
 				t.Fatalf("removal record after cancel = %+v", r)
 			}
+			wantTTLFloor := uint32(0)
+			if phase == statepkg.AlgoRolloverStateDSPropagation {
+				wantTTLFloor = 60
+			}
+			if r.ParentDSTTL != wantTTLFloor {
+				t.Fatalf("parent TTL floor after cancel = %d, want %d carried from the algorithm rollover", r.ParentDSTTL, wantTTLFloor)
+			}
 			if !zs.ParallelDS.SafeAfter.Equal(horizon) || !zs.ParallelDS.PushedAt.Equal(pushed) || zs.ParallelDS.Withheld {
 				t.Fatalf("parallel DS state after cancel = %+v, want horizon %s and registrar marker %s carried over", zs.ParallelDS, horizon, pushed)
 			}
@@ -974,7 +981,21 @@ func TestAlgorithmRolloverCancel_RetiresTheGeneratedPair(t *testing.T) {
 			if zs.Rollover.State != statepkg.ParallelRolloverStateDSGoneWait || !zs.HasParallelSigning() {
 				t.Fatalf("state=%s parallel=%v, want the TTL wait with both pairs signing", zs.Rollover.State, zs.HasParallelSigning())
 			}
-			z.state.Mutate(func() { zs.Rollover.DSObservedAt = time.Now().Add(-2 * time.Second) })
+			if phase == statepkg.AlgoRolloverStateDSPropagation {
+				// The new DS was previously observed with TTL 60. The removal
+				// probe now reports TTL 1, but two seconds must not retire keys
+				// that resolvers may still cache for the earlier 60-second TTL.
+				z.state.Mutate(func() { zs.Rollover.DSObservedAt = time.Now().Add(-2 * time.Second) })
+				if err := rm.CheckParallelRollover(z.domain); err != nil {
+					t.Fatal(err)
+				}
+				if zs.Rollover.State != statepkg.ParallelRolloverStateDSGoneWait || !zs.HasParallelSigning() {
+					t.Fatal("the earlier, longer parent TTL was not enforced")
+				}
+			}
+			z.state.Mutate(func() {
+				zs.Rollover.DSObservedAt = time.Now().Add(-effectiveParentDSTTL(zs.Rollover.ParentDSTTL) - time.Second)
+			})
 			if err := rm.CheckParallelRollover(z.domain); err != nil {
 				t.Fatal(err)
 			}

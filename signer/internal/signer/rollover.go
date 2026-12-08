@@ -195,7 +195,7 @@ func (rm *RolloverManager) BeginParallelDisable(domain string) error {
 	if zoneState.Rollover != nil {
 		return fmt.Errorf("rollover already in progress")
 	}
-	record := parallelRemovalRecord(zoneState.ParallelKSK, zoneState.ParallelZSK)
+	record := parallelRemovalRecord(zoneState.ParallelKSK, zoneState.ParallelZSK, 0)
 	rm.state.Mutate(func() { zoneState.Rollover = record })
 	metrics.RecordRolloverOperation(domain, "parallel", "disable-start")
 	return rm.state.Save()
@@ -203,7 +203,7 @@ func (rm *RolloverManager) BeginParallelDisable(domain string) error {
 
 // parallelRemovalRecord is the first phase of removing a permanent parallel
 // pair: its DS leaves the parent while both pairs keep signing.
-func parallelRemovalRecord(parallelKSK, parallelZSK *statepkg.KeyState) *statepkg.RolloverState {
+func parallelRemovalRecord(parallelKSK, parallelZSK *statepkg.KeyState, parentTTLFloor uint32) *statepkg.RolloverState {
 	return &statepkg.RolloverState{
 		Type:         "parallel",
 		KeySet:       statepkg.KeySetParallel,
@@ -212,7 +212,11 @@ func parallelRemovalRecord(parallelKSK, parallelZSK *statepkg.KeyState) *statepk
 		OldZSKID:     parallelZSK.ID,
 		OldAlgorithm: parallelKSK.Algorithm,
 		Started:      time.Now().UTC(),
-		Action:       fmt.Sprintf("Do not remove the %s DS yet: the signer must first observe and remember its live parent TTL", parallelKSK.Algorithm),
+		// A cancelled algorithm rollover may already have observed this DS
+		// with a longer TTL than the parent serves now. Keep that historical
+		// floor so a later TTL reduction cannot shorten key retirement.
+		ParentDSTTL: parentTTLFloor,
+		Action:      fmt.Sprintf("Do not remove the %s DS yet: the signer must first observe and remember its live parent TTL", parallelKSK.Algorithm),
 	}
 }
 
@@ -1441,7 +1445,7 @@ func (rm *RolloverManager) CancelAlgorithmRollover(domain string) (restoredParal
 	oldWarnings := append([]string(nil), zoneState.Warnings...)
 	var removal *statepkg.RolloverState
 	if !record.AdoptedParallel {
-		removal = parallelRemovalRecord(newKSKState, newZSKState)
+		removal = parallelRemovalRecord(newKSKState, newZSKState, record.ParentDSTTL)
 	}
 	rm.state.Mutate(func() {
 		zoneState.KSK = oldKSKState

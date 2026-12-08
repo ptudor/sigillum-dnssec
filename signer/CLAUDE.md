@@ -478,7 +478,7 @@ type Registrar interface {
 | old-DS-removal phase (daemon, algorithm)           | `ReplaceDS([new KSK])`, once the new keys have propagated |
 | ZSK rollover                                       | nothing — ZSK doesn't touch DS                           |
 | `parallel enable`                                  | nothing at start; `AddDS([parallel KSK])` alone by the daemon once the pair has propagated. Refused → recorded as withheld, never retried |
-| any update while a parallel DS is wanted but not yet accepted | `AddDS([parallel KSK])` alone first; refused or failing, it is left out of that update |
+| any update while a parallel DS is wanted but not yet accepted | `AddDS([parallel KSK])` alone first; refusal withholds it. A transient failure leaves it out of an additive update; before an exact-set replacement, read-back retains a confirmed DS or defers the replacement when its presence cannot be determined safely |
 | `parallel ds <zone> withhold`                      | `ReplaceDS` without it, only if the registrar holds it    |
 | `parallel disable`, cancelled algorithm rollover   | `ReplaceDS` without the pair's DS, only if it is at the parent or automation published it |
 
