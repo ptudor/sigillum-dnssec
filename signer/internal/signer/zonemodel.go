@@ -18,7 +18,8 @@ import (
 // presentation string, and every place that groups or compares owners — RRset
 // formation, delegation and occlusion checks, empty non-terminals, denial-chain
 // owners and ordering — keys on it. Records keep their original spelling in
-// the output; signing operates on the complete semantic RRset.
+// the output; signing operates on the complete semantic RRset, with the RDATA
+// names a signature covers in lower case given the same canonical spelling.
 //
 // zoneModel indexes one immutable input snapshot once and is shared by chain
 // generation, signing and self-verification. Occlusion is answered by walking
@@ -329,15 +330,84 @@ func groupRRsets(records []dns.RR) (map[rrsetKey][]dns.RR, []*dns.RRSIG) {
 	return rrsets, rrsigs
 }
 
-// canonicalRRset returns copies of an RRset with every owner rewritten to the
-// canonical spelling, which is what the wire-format signature covers (RFC 4034
-// §6.2). The records that will be written are never mutated.
+// canonicalRRset returns copies of an RRset spelled the way the signature
+// covers it (RFC 4034 §6.2): every owner in the canonical spelling, and with
+// it every RDATA domain name that is signed in lower case
+// (canonicalizeRdataNames). The records that will be written are never
+// mutated.
 func canonicalRRset(rrset []dns.RR) []dns.RR {
 	out := make([]dns.RR, len(rrset))
 	for i, rr := range rrset {
 		cp := dns.Copy(rr)
 		cp.Header().Name = canonicalName(cp.Header().Name)
+		canonicalizeRdataNames(cp)
 		out[i] = cp
 	}
 	return out
+}
+
+// canonicalizeRdataNames rewrites in place, to the canonical spelling, the
+// RDATA domain names a signature covers in lower case: those of the types
+// RFC 4034 §6.2 lists, as RFC 6840 §5.1 corrects that list (HINFO carries no
+// name, and the Next Domain Name of an NSEC record keeps its case). RFC 3597
+// §7 keeps every later type out of it, so the names in an SVCB or HTTPS
+// record, for example, are signed exactly as written. This is the set
+// miekg/dns folds while it builds the signed data — it leaves A6 and NXT,
+// both long obsolete, alone, and an RRSIG is never signed — so for a name
+// written in plain letters nothing changes.
+//
+// What changes is a letter written as a decimal escape. The library
+// lowercases the presentation string, in which `\077ail` ("Mail") holds no
+// upper-case letter. The name went into the signed data as "Mail", while a
+// validator reads "Mail" from the wire, folds it to "mail" and rejects the
+// signature; the post-sign check went through the same code and agreed with
+// the signature it should have caught. The canonical spelling leaves no
+// letter behind an escape.
+func canonicalizeRdataNames(rr dns.RR) {
+	switch x := rr.(type) {
+	case *dns.NS:
+		x.Ns = canonicalName(x.Ns)
+	case *dns.MD:
+		x.Md = canonicalName(x.Md)
+	case *dns.MF:
+		x.Mf = canonicalName(x.Mf)
+	case *dns.CNAME:
+		x.Target = canonicalName(x.Target)
+	case *dns.SOA:
+		x.Ns = canonicalName(x.Ns)
+		x.Mbox = canonicalName(x.Mbox)
+	case *dns.MB:
+		x.Mb = canonicalName(x.Mb)
+	case *dns.MG:
+		x.Mg = canonicalName(x.Mg)
+	case *dns.MR:
+		x.Mr = canonicalName(x.Mr)
+	case *dns.PTR:
+		x.Ptr = canonicalName(x.Ptr)
+	case *dns.MINFO:
+		x.Rmail = canonicalName(x.Rmail)
+		x.Email = canonicalName(x.Email)
+	case *dns.MX:
+		x.Mx = canonicalName(x.Mx)
+	case *dns.RP:
+		x.Mbox = canonicalName(x.Mbox)
+		x.Txt = canonicalName(x.Txt)
+	case *dns.AFSDB:
+		x.Hostname = canonicalName(x.Hostname)
+	case *dns.RT:
+		x.Host = canonicalName(x.Host)
+	case *dns.SIG:
+		x.SignerName = canonicalName(x.SignerName)
+	case *dns.PX:
+		x.Map822 = canonicalName(x.Map822)
+		x.Mapx400 = canonicalName(x.Mapx400)
+	case *dns.NAPTR:
+		x.Replacement = canonicalName(x.Replacement)
+	case *dns.KX:
+		x.Exchanger = canonicalName(x.Exchanger)
+	case *dns.SRV:
+		x.Target = canonicalName(x.Target)
+	case *dns.DNAME:
+		x.Target = canonicalName(x.Target)
+	}
 }

@@ -35,6 +35,16 @@ today and how to use it.
   gains an `mldsa-interop` job in which dnspython verifies zones the signer
   produced and the signer takes over keys and zones dnspython produced.
 
+- Signer: a letter written as a decimal escape in a domain name inside a
+  record's data (`\077ail.example.com.` as an MX target, for example) was
+  signed in upper case. Validators read "Mail" from the wire, fold it to lower
+  case as RFC 4034 §6.2 requires, and rejected the signature over that RRset,
+  while the signer's own post-sign check accepted it. NS, CNAME, SOA, PTR, MX,
+  SRV, NAPTR, DNAME and the other record types that section lists were
+  affected, under every algorithm except ML-DSA-44; names written with plain
+  letters, in any case, and owner names were not. Signing the zone again
+  (`sigillum-signer resign`, or the next scheduled pass) repairs it.
+
 - Build both services with Go 1.27.4 and update `golang.org/x/net` to
   v0.62.0, addressing the standard-library and network-module advisories
   reported by the scheduled security checks.

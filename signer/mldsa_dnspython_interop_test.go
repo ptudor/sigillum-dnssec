@@ -19,7 +19,9 @@ import (
 // common with this project, so it is the outside reader the draft's single
 // example cannot be: it verifies every signature of zones the compiled CLI
 // signed with MLDSA44 — alone and beside ED25519 in an algorithm rollover —
-// and its own keys and signatures are taken over and verified here. The
+// and its own keys and signatures are taken over and verified here. The zone
+// spells some names with escaped letters, which a signer has to fold to lower
+// case exactly as a reader of the wire form does, whatever the algorithm. The
 // ordinary unit-test jobs do not need Python.
 func TestMLDSA44DnspythonInterop(t *testing.T) {
 	if os.Getenv("SIGILLUM_MLDSA_INTEROP") != "1" {
@@ -67,6 +69,11 @@ naptr IN NAPTR 100 10 "s" "SIP+D2U" "" _sip._udp.%[1]s.
 sub IN NS ns.sub.%[1]s.
 sub IN DS 12345 15 2 E2D3C916F6DEEAC73294E8268FB5885044A833FC5459588F4A9184CFC41A5766
 ns.sub IN A 192.0.2.53
+; Letters written as decimal escapes. On the wire they are the same names as
+; "Backup", "Escaped" and "WWW", and the signature covers them in lower case.
+@ IN MX 20 \066ackup.%[1]s.
+backup IN A 192.0.2.26
+\069scaped IN CNAME \087\087\087.%[1]s.
 `
 	// setup lays out one zone's working directory and returns the paths.
 	setup := func(t *testing.T, domain, algorithm, denial string) (work, zonePath, configPath, signedPath string) {
