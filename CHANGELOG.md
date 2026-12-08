@@ -44,6 +44,12 @@ today and how to use it.
   affected, under every algorithm except ML-DSA-44; names written with plain
   letters, in any case, and owner names were not. Signing the zone again
   (`sigillum-signer resign`, or the next scheduled pass) repairs it.
+- Signer: Windows is explicitly not a build target. The Windows build had
+  long failed with a compile error in `internal/fsutil`, and the stubs kept
+  for it would have deadlocked `serve` had it compiled. The stubs are removed
+  and `internal/fsutil` carries a build constraint, so a Windows build stops
+  with one message, "build constraints exclude all Go files". Nothing changes
+  on Linux, FreeBSD or macOS (RM51X-035).
 
 - Build both services with Go 1.27.4 and update `golang.org/x/net` to
   v0.62.0, addressing the standard-library and network-module advisories

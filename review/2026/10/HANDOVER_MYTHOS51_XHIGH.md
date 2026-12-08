@@ -25,9 +25,15 @@ Behaviour notes the next engineer should know:
 - **RM51X-005 output.** Descendants of an indeterminate zone carry the error `ancestor zone X could not be authenticated; no authenticated chain of trust reaches this zone` and per-server status `indeterminate`; served DNSKEYs stay in the JSON as diagnostics.
 - The review's validator probes (`REVIEW_MYTHOS51_XHIGH_validator_probes.go.txt`) for F1, F5 (RM51X-005) and F27 (RM51X-006) are now real tests; the remaining probes (F2 → RM51X-027, F4 → RM51X-028, F9 → RM51X-096, F11 → RM51X-097, F7 → RM51X-098) still reproduce their findings and can be ported the same way.
 
+## Done since this handover
+
+| Finding | Date | What changed |
+| --- | --- | --- |
+| RM51X-035 the Windows build does not compile; its lock stub would deadlock `serve` | 2026-12-07 | Windows dropped explicitly, the first of the two fixes the review offers: `signer/internal/fsutil` carries `//go:build !windows`, the four `_windows.go` stubs and the `syslogSupported` switch are removed, and the signer README and CLAUDE.md say so. `GOOS=windows go build ./...` in `signer/` stops with "build constraints exclude all Go files in …/internal/fsutil". The validator builds for Windows and is unchanged. |
+
 ## Not done
 
-Everything from RM51X-007 onward. The review's "Suggested fix order" still applies; with steps 1–4 complete the next steps are:
+Everything from RM51X-007 onward, except RM51X-035 above. The review's "Suggested fix order" still applies; with steps 1–4 complete the next steps are:
 
 5. **RM51X-007, RM51X-029, RM51X-086, RM51X-088** — signing-core correctness: CDS/CDNSKEY signed by the KSK, NSEC/NSEC3 TTL = min(SOA TTL, MINIMUM), apex DNAME occlusion, class/TTL validation. Independent, small, each with a verifier check.
 6. **RM51X-008 → RM51X-013, RM51X-056** — filesystem writers (symlink resolution first, then the directory-write preflight and owner preservation).

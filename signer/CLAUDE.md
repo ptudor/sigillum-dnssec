@@ -591,8 +591,9 @@ status.go            # status/output DTOs (sit above state + validate)
 zone_identity.go     # canonical-conflict check (bridges config + state)
 registrar_cli.go     # `registrar` subcommands — CLI glue over the registrar pkg
 import_cli.go        # `import` — key inventory, parent/served probes, plan, transaction
-filelock_*.go        # state-dir lock (build-tagged unix/windows)
-syslog_*.go          # syslog handler (build-tagged unix/windows)
+filelock_unix.go     # state-dir and daemon-instance locks (flock)
+hooks_unix.go        # hook process groups and their termination
+syslog_unix.go       # syslog handler
 
 internal/
     config/          # Config + all sub-config types, LoadConfig, zone-file edits
@@ -605,6 +606,12 @@ internal/
     validate/        # internet DNSSEC Validator + result types
     dnssectest/      # shared test fixtures (Config) — imported only by test files
 ```
+
+The signer is built for Unix only. `internal/fsutil` and the `*_unix.go` files
+carry `//go:build !windows`, and there are no Windows counterparts: a Windows
+build stops with "build constraints exclude all Go files" in `internal/fsutil`
+(RM51X-035). Do not add `_windows.go` stubs; key protection, locking and hook
+termination all rest on Unix semantics.
 
 Dependency direction (leaves first): `fsutil`/`mldsa44` → `config` → `state` →
 `metrics`/`signer` → `registrar` → `validate` → root. The root package and

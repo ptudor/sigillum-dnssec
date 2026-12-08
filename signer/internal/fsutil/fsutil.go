@@ -1,3 +1,14 @@
+//go:build !windows
+
+// Package fsutil is how the signer writes files: atomic, durable replacement
+// (temporary file, fsync, rename, directory fsync) and Unix ownership, so that
+// what a command run as root writes under data_dir belongs to the daemon
+// account.
+//
+// The package is not built for Windows, and neither is the signer. Private
+// keys are protected by Unix ownership and permission bits, and the state
+// lock (flock), hook process groups and syslog are Unix facilities; the
+// supported deployments are the Unix systems NSD and BIND run on (RM51X-035).
 package fsutil
 
 import (
@@ -81,7 +92,7 @@ func InitOwnershipTarget(refPath string) (OwnershipStatus, error) {
 	}
 	stat, ok := info.Sys().(*syscall.Stat_t)
 	if !ok {
-		return OwnershipInactive, nil // Non-Unix platform; chown semantics don't apply.
+		return OwnershipInactive, nil // No owner recorded for the target; nothing to inherit.
 	}
 	if stat.Uid == 0 && stat.Gid == 0 {
 		return OwnershipInactive, nil // Target is root-owned already; nothing to inherit.
@@ -266,13 +277,13 @@ func WriteConfigFileAtomic(path string, data []byte) error {
 }
 
 // preserveOwner chowns path to the uid/gid recorded in info (a prior os.Stat of the
-// replacement's destination). It is a no-op on non-Unix platforms and when not
+// replacement's destination). It is a no-op when info records no owner and when not
 // running as root (a non-root process cannot chown, and the file already carries the
 // invoking user's ownership).
 func preserveOwner(path string, info os.FileInfo) error {
 	stat, ok := info.Sys().(*syscall.Stat_t)
 	if !ok {
-		return nil // non-Unix: ownership model doesn't apply
+		return nil // no owner recorded; nothing to preserve
 	}
 	if geteuid() != 0 {
 		return nil

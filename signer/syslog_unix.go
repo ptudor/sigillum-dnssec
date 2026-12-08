@@ -83,8 +83,3 @@ func (h *syslogHandler) WithGroup(name string) slog.Handler {
 		groups: newGroups,
 	}
 }
-
-// syslogSupported returns true on Unix systems
-func syslogSupported() bool {
-	return true
-}

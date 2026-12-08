@@ -265,22 +265,17 @@ func setupLogging() {
 
 	switch logOutput {
 	case "syslog":
-		if !syslogSupported() {
-			fmt.Fprintf(os.Stderr, "syslog not supported on this platform, falling back to stderr\n")
+		// Close the previous syslog connection before dialing a new one,
+		// mirroring the logFile handling below — without this each SIGHUP
+		// reload leaks one syslog fd.
+		closeSyslogWriter()
+		h, closer, err := newSyslogHandler(level)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "failed to connect to syslog: %v, falling back to stderr\n", err)
 			handler = slog.NewTextHandler(os.Stderr, opts)
 		} else {
-			// Close the previous syslog connection before dialing a new one,
-			// mirroring the logFile handling below — without this each SIGHUP
-			// reload leaks one syslog fd.
-			closeSyslogWriter()
-			h, closer, err := newSyslogHandler(level)
-			if err != nil {
-				fmt.Fprintf(os.Stderr, "failed to connect to syslog: %v, falling back to stderr\n", err)
-				handler = slog.NewTextHandler(os.Stderr, opts)
-			} else {
-				handler = h
-				syslogCloser = closer
-			}
+			handler = h
+			syslogCloser = closer
 		}
 	case "stderr", "":
 		if logFormat == "json" {

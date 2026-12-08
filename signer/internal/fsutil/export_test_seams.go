@@ -1,3 +1,5 @@
+//go:build !windows
+
 package fsutil
 
 // SetSyncDirForTest installs the test-only directory-fsync seam used by the

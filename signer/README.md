@@ -56,6 +56,10 @@ make build-freebsd      # FreeBSD
 make build-darwin-arm64 # macOS Apple Silicon
 ```
 
+The signer builds for Linux, FreeBSD and macOS. There is no Windows build:
+private keys are protected by Unix file ownership and permissions, and the
+state lock, hook termination and syslog use Unix facilities.
+
 ### Directory Setup
 
 ```bash

@@ -175,7 +175,7 @@ func (f *fakeCloser) Close() error {
 }
 
 // closeSyslogWriter must close exactly the tracked writer once, clear the
-// tracker, and be nil-safe (fresh startup / Windows / non-syslog outputs).
+// tracker, and be nil-safe (fresh startup / non-syslog outputs).
 func TestCloseSyslogWriter_ClosesAndClearsTracker(t *testing.T) {
 	origCloser := syslogCloser
 	t.Cleanup(func() { syslogCloser = origCloser })
