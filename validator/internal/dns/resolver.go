@@ -69,7 +69,7 @@ func (r *Resolver) exchangeRecursive(ctx context.Context, qname string, qtype ui
 	msg.SetQuestion(dns.Fqdn(qname), qtype)
 	msg.RecursionDesired = true
 	msg.CheckingDisabled = true
-	msg.SetEdns0(4096, false)
+	msg.SetEdns0(EDNSUDPSize, false)
 
 	resp, _, _, err := r.querier.exchange(ctx, r.recursive, msg)
 	if err != nil {

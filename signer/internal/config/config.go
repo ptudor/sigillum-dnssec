@@ -513,9 +513,10 @@ func (c *Config) Validate() error {
 		"ECDSAP384SHA384": true,
 		"RSASHA256":       true, // supported for zones taken over from other signers
 		"RSASHA512":       true,
+		"MLDSA44":         true, // post-quantum (algorithm 18); opt-in, see docs/post-quantum.md
 	}
 	if !validAlgorithms[c.DNSSEC.Algorithm] {
-		return fmt.Errorf("unsupported algorithm %q (supported: ED25519, ECDSAP256SHA256, ECDSAP384SHA384, RSASHA256, RSASHA512)", c.DNSSEC.Algorithm)
+		return fmt.Errorf("unsupported algorithm %q (supported: ED25519, ECDSAP256SHA256, ECDSAP384SHA384, RSASHA256, RSASHA512, MLDSA44)", c.DNSSEC.Algorithm)
 	}
 
 	// Validate per-zone algorithms

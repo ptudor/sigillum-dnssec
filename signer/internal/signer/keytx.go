@@ -515,7 +515,7 @@ func ValidateKeyForImport(domain, keyType string, dnskey *dns.DNSKEY, privateKey
 	if err := s.signRRSIG(rrsig, probe, dnskey, privateKey); err != nil {
 		return fmt.Errorf("%s for %s cannot sign: %w", keyType, domain, err)
 	}
-	if err := rrsig.Verify(dnskey, probe); err != nil {
+	if err := VerifyRRSIG(rrsig, dnskey, probe); err != nil {
 		return fmt.Errorf("%s for %s: a signature made with the private key does not verify under the public key: %w", keyType, domain, err)
 	}
 	return nil

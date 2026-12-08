@@ -23,6 +23,7 @@ import (
 	"github.com/miekg/dns"
 	"github.com/ptudor/sigillum-dnssec/signer/internal/config"
 	"github.com/ptudor/sigillum-dnssec/signer/internal/fsutil"
+	"github.com/ptudor/sigillum-dnssec/signer/internal/mldsa44"
 )
 
 // KeyGenerator handles DNSSEC key generation and storage
@@ -281,6 +282,17 @@ func generateDNSSECKey(domain, algorithm string, flags uint16) (*dns.DNSKEY, []b
 			return nil, nil, err
 		}
 
+	case mldsa44.Mnemonic:
+		// Post-quantum, and never the default: see mldsa.go for what choosing
+		// it means for a zone.
+		dnskey.Algorithm = mldsa44.Algorithm
+		seed, public, err := mldsa44.GenerateKey()
+		if err != nil {
+			return nil, nil, err
+		}
+		dnskey.PublicKey = base64.StdEncoding.EncodeToString(public)
+		privateKey = seed
+
 	default:
 		return nil, nil, fmt.Errorf("unsupported algorithm: %s", algorithm)
 	}
@@ -397,7 +409,10 @@ func releaseReservation(path string) {
 // or migration; Go's 64-byte expanded form is reduced to its seed only when
 // the embedded public suffix is consistent with it (RA6X-030). Files written
 // earlier in the 64-byte form remain readable by this signer. An RSA key is
-// written in BIND's multi-field form (see rsa.go).
+// written in BIND's multi-field form (see rsa.go). An ML-DSA-44 key is its
+// 32-byte seed in the same PrivateKey field, as in the example of
+// draft-westerbaan-dnssec-mldsa and as dnspython and the DNS library's
+// successor write it.
 func formatPrivateKey(dnskey *dns.DNSKEY, privateKey []byte) (string, error) {
 	created := time.Now().UTC().Format("20060102150405")
 	if isRSA(dnskey.Algorithm) {
@@ -680,7 +695,7 @@ func validateLoadedKey(dnskey *dns.DNSKEY, domain, keyType string) error {
 		return fmt.Errorf("key flags %d do not match role %q (want %d)", dnskey.Flags, keyType, wantFlags)
 	}
 	switch dnskey.Algorithm {
-	case dns.ED25519, dns.ECDSAP256SHA256, dns.ECDSAP384SHA384, dns.RSASHA256, dns.RSASHA512:
+	case dns.ED25519, dns.ECDSAP256SHA256, dns.ECDSAP384SHA384, dns.RSASHA256, dns.RSASHA512, mldsa44.Algorithm:
 	case dns.RSASHA1, dns.RSASHA1NSEC3SHA1:
 		// The key material is ordinary RSA and would sign, but validating
 		// resolvers no longer accept SHA-1 signatures as secure (RFC 8624
@@ -786,12 +801,15 @@ func ParseDNSKEYFromFile(content string) (*dns.DNSKEY, error) {
 // pair a freshly written .key with a stale .private of a different key (R-009), and a
 // standard BIND/ldns ED25519 key stores the private half as a 32-byte seed the raw signer
 // would otherwise reject (R-010). It accepts every key form this signer generates or
-// imports: 64-byte or 32-byte-seed ED25519, 32/48-byte ECDSA P-256/P-384, and RSA as
+// imports: 64-byte or 32-byte-seed ED25519, 32/48-byte ECDSA P-256/P-384, RSA as
 // PKCS #1 DER (the SHA-1 variants included, so an import can report on them; they
-// are refused for signing by validateLoadedKey).
+// are refused for signing by validateLoadedKey), and the 32-byte seed of ML-DSA-44.
 func VerifyKeyPairCorrespondence(dnskey *dns.DNSKEY, privateKey []byte) error {
 	if isRSA(dnskey.Algorithm) || isSHA1RSA(dnskey.Algorithm) {
 		return verifyRSACorrespondence(dnskey, privateKey)
+	}
+	if dnskey.Algorithm == mldsa44.Algorithm {
+		return verifyMLDSA44Correspondence(dnskey, privateKey)
 	}
 	pubBytes, err := base64.StdEncoding.DecodeString(dnskey.PublicKey)
 	if err != nil {
@@ -922,6 +940,10 @@ func AlgorithmName(alg uint8) string {
 		dns.ECDSAP384SHA384:  "ECDSAP384SHA384",
 		dns.ED25519:          "ED25519",
 		dns.ED448:            "ED448",
+		17:                   "SM2SM3",
+		mldsa44.Algorithm:    mldsa44.Mnemonic,
+		19:                   "MTLMLDSA44",
+		23:                   "ECC-GOST12",
 	}
 	if name, ok := names[alg]; ok {
 		return name
@@ -933,8 +955,9 @@ func AlgorithmName(alg uint8) string {
 // signer can generate and sign with (R-062: the set must stay in lockstep
 // with generateDNSSECKey, signRRSIG and validateLoadedKey). RSA is here for
 // zones taken over from other signers and for registrars that accept nothing
-// else; ED25519 is the recommendation for anything new.
-var SupportedAlgorithmNames = []string{"ED25519", "ECDSAP256SHA256", "ECDSAP384SHA384", "RSASHA256", "RSASHA512"}
+// else; ED25519 is the recommendation for anything new. MLDSA44 is the
+// post-quantum algorithm, for operators who choose it knowingly (mldsa.go).
+var SupportedAlgorithmNames = []string{"ED25519", "ECDSAP256SHA256", "ECDSAP384SHA384", "RSASHA256", "RSASHA512", mldsa44.Mnemonic}
 
 // AlgorithmFromName returns the algorithm number for one of
 // SupportedAlgorithmNames. Names are case-sensitive, as in the config file.
@@ -945,6 +968,7 @@ func AlgorithmFromName(name string) (uint8, error) {
 		"ECDSAP384SHA384": dns.ECDSAP384SHA384,
 		"RSASHA256":       dns.RSASHA256,
 		"RSASHA512":       dns.RSASHA512,
+		mldsa44.Mnemonic:  mldsa44.Algorithm,
 	}
 	alg, ok := names[name]
 	if !ok {

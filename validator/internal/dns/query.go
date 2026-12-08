@@ -2,11 +2,22 @@ package dns
 
 import (
 	"context"
+	"fmt"
 	"net"
 	"time"
 
 	"github.com/miekg/dns"
 )
+
+// EDNSUDPSize is the UDP payload size every query advertises. 1232 bytes is
+// the DNS Flag Day 2020 value that current resolvers and servers default to
+// (RFC 9715 recommends at most 1400): an answer that does not fit comes back
+// truncated and is fetched again over TCP, instead of arriving as IP fragments
+// that many paths drop silently — a drop this tool would report as a server
+// that timed out. Asking the way resolvers ask also means a zone whose servers
+// cannot answer over TCP is seen failing here as it fails for them. With
+// ML-DSA-44, where one signature is 2420 bytes, that is every signed answer.
+const EDNSUDPSize = 1232
 
 // Querier handles DNS queries
 type Querier struct {
@@ -49,7 +60,10 @@ func (q *Querier) dial(server string) string {
 // exchange is the shared transport for every query this package sends: UDP
 // first, retried over TCP when the UDP answer is truncated, so a large answer
 // is never silently treated as complete (RA6X-019). truncated reports that the
-// UDP answer was truncated (the returned message is then the TCP answer).
+// UDP answer was truncated (the returned message is then the TCP answer). A
+// failed retry says so: "the server answers, but not over TCP" is a different
+// fault from a server that does not answer at all, and for a zone whose
+// answers no longer fit in UDP it is the one that takes the zone down.
 func (q *Querier) exchange(ctx context.Context, server string, msg *dns.Msg) (resp *dns.Msg, rtt time.Duration, truncated bool, err error) {
 	// The egress policy is enforced here, at the single boundary every query
 	// — UDP and its TCP retry, authoritative and recursive — passes through
@@ -66,6 +80,9 @@ func (q *Querier) exchange(ctx context.Context, server string, msg *dns.Msg) (re
 		truncated = true
 		client.Net = "tcp"
 		resp, rtt, err = client.ExchangeContext(ctx, msg, q.dial(server))
+		if err != nil {
+			err = fmt.Errorf("the UDP answer was truncated and the retry over TCP failed: %w", err)
+		}
 	}
 	return resp, rtt, truncated, err
 }
@@ -85,7 +102,7 @@ func (q *Querier) QueryWithRecursion(ctx context.Context, server, qname string, 
 	// Build the query message
 	msg := new(dns.Msg)
 	msg.SetQuestion(dns.Fqdn(qname), qtype)
-	msg.SetEdns0(4096, true) // Enable DNSSEC OK (DO) bit
+	msg.SetEdns0(EDNSUDPSize, true) // Enable DNSSEC OK (DO) bit
 	msg.RecursionDesired = recurse
 	// Recursive queries go to a resolver that may validate and would then answer
 	// SERVFAIL for a DNSSEC-broken zone, hiding the very records this tool exists

@@ -82,6 +82,8 @@ nfpms:
         dst: /usr/share/doc/sigillum-signer/README.md
       - src: docs/linux-packages.md
         dst: /usr/share/doc/sigillum-signer/linux-packages.md
+      - src: docs/post-quantum.md
+        dst: /usr/share/doc/sigillum-signer/post-quantum.md
       # Debian slim retains copyright while excluding other documentation.
       - src: THIRD_PARTY_NOTICES.md
         dst: /usr/share/doc/sigillum-signer/copyright
@@ -127,6 +129,8 @@ nfpms:
         dst: /usr/share/doc/sigillum-validator/README.md
       - src: docs/linux-packages.md
         dst: /usr/share/doc/sigillum-validator/linux-packages.md
+      - src: docs/post-quantum.md
+        dst: /usr/share/doc/sigillum-validator/post-quantum.md
       # Debian slim retains copyright while excluding other documentation.
       - src: THIRD_PARTY_NOTICES.md
         dst: /usr/share/doc/sigillum-validator/copyright

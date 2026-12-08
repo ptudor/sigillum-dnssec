@@ -3,6 +3,8 @@ package validator
 import (
 	"context"
 	"crypto"
+	"crypto/mldsa"
+	"encoding/base64"
 	"net"
 	"strings"
 	"sync"
@@ -11,6 +13,7 @@ import (
 
 	"github.com/miekg/dns"
 	dnspkg "github.com/ptudor/sigillum-dnssec/validator/internal/dns"
+	"github.com/ptudor/sigillum-dnssec/validator/internal/mldsa44"
 )
 
 // This file is the hermetic caller-level harness the Astra 6 review asked for
@@ -44,7 +47,9 @@ type mockDNS struct {
 	dropped       map[qkey]bool // questions that get no reply at all
 	truncate      map[qkey]bool // questions answered truncated (empty) over UDP only
 	seen          []dns.Question
-	seenRecursive []bool // RD flag of each question in seen (false = an authoritative dial)
+	seenRecursive []bool          // RD flag of each question in seen (false = an authoritative dial)
+	seenTCP       []bool          // whether each question in seen arrived over TCP
+	udpSizes      map[uint16]bool // EDNS payload sizes advertised on UDP queries
 }
 
 // newMockDNS starts a DNS server on an ephemeral loopback port over both UDP
@@ -71,9 +76,21 @@ func newMockDNS(t *testing.T) *mockDNS {
 		if host, _, err := net.SplitHostPort(w.LocalAddr().String()); err == nil && strings.Contains(host, ":") {
 			family = "v6"
 		}
+		overUDP := w.RemoteAddr().Network() == "udp"
+		udpSize := dns.MinMsgSize
+		if opt := req.IsEdns0(); opt != nil {
+			udpSize = int(opt.UDPSize())
+		}
 		m.mu.Lock()
 		m.seen = append(m.seen, q)
 		m.seenRecursive = append(m.seenRecursive, req.RecursionDesired)
+		m.seenTCP = append(m.seenTCP, !overUDP)
+		if overUDP {
+			if m.udpSizes == nil {
+				m.udpSizes = make(map[uint16]bool)
+			}
+			m.udpSizes[uint16(udpSize)] = true
+		}
 		h := m.handlers[key]
 		if fam := m.byFamily[family]; fam != nil {
 			if fh, ok := fam[key]; ok {
@@ -112,6 +129,12 @@ func newMockDNS(t *testing.T) *mockDNS {
 		resp.Authoritative = true
 		if opt := req.IsEdns0(); opt != nil {
 			resp.SetEdns0(4096, opt.Do())
+		}
+		// Like a real server, never send more over UDP than the query's
+		// advertised payload size: a larger answer goes out truncated and
+		// the client comes back over TCP.
+		if overUDP {
+			resp.Truncate(udpSize)
 		}
 		_ = w.WriteMsg(resp)
 	})
@@ -277,6 +300,30 @@ func (m *mockDNS) questions() []dns.Question {
 	return append([]dns.Question(nil), m.seen...)
 }
 
+// tcpQuestions counts the questions for name/qtype that arrived over TCP.
+func (m *mockDNS) tcpQuestions(name string, qtype uint16) int {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	n := 0
+	for i, q := range m.seen {
+		if m.seenTCP[i] && q.Qtype == qtype && dns.CanonicalName(q.Name) == dns.CanonicalName(name) {
+			n++
+		}
+	}
+	return n
+}
+
+// advertisedUDPSizes returns the EDNS payload sizes seen on UDP queries.
+func (m *mockDNS) advertisedUDPSizes() []uint16 {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	sizes := make([]uint16, 0, len(m.udpSizes))
+	for s := range m.udpSizes {
+		sizes = append(sizes, s)
+	}
+	return sizes
+}
+
 // newValidator builds a Validator whose recursive resolver, authoritative
 // servers and root servers are all the mock, using the port seam.
 func (m *mockDNS) newValidator() *Validator {
@@ -386,7 +433,8 @@ func rrHdr(name string, rrtype uint16) dns.RR_Header {
 	return dns.RR_Header{Name: dns.Fqdn(name), Rrtype: rrtype, Class: dns.ClassINET, Ttl: 300}
 }
 
-// testZone is a signed test zone: an ECDSA P-256 KSK and ZSK with signers.
+// testZone is a signed test zone: a KSK and a ZSK with signers. The keys are
+// ECDSA P-256 unless the zone was made with newTestZoneWithAlgorithm.
 type testZone struct {
 	name      string
 	ksk, zsk  *dns.DNSKEY
@@ -396,20 +444,45 @@ type testZone struct {
 
 func newTestZone(t *testing.T, name string) *testZone {
 	t.Helper()
+	return newTestZoneWithAlgorithm(t, name, dns.ECDSAP256SHA256)
+}
+
+// newTestZoneWithAlgorithm is newTestZone with keys of the given algorithm:
+// ECDSA P-256 or ML-DSA-44.
+func newTestZoneWithAlgorithm(t *testing.T, name string, alg uint8) *testZone {
+	t.Helper()
 	name = dns.Fqdn(name)
 	z := &testZone{name: name}
-	z.ksk, z.kskSigner = genSigningKey(t, name, 257)
-	z.zsk, z.zskSigner = genSigningKey(t, name, 256)
+	z.ksk, z.kskSigner = genSigningKeyWithAlgorithm(t, name, 257, alg)
+	z.zsk, z.zskSigner = genSigningKeyWithAlgorithm(t, name, 256, alg)
 	return z
 }
 
 func genSigningKey(t *testing.T, zone string, flags uint16) (*dns.DNSKEY, crypto.Signer) {
 	t.Helper()
+	return genSigningKeyWithAlgorithm(t, zone, flags, dns.ECDSAP256SHA256)
+}
+
+func genSigningKeyWithAlgorithm(t *testing.T, zone string, flags uint16, alg uint8) (*dns.DNSKEY, crypto.Signer) {
+	t.Helper()
 	k := &dns.DNSKEY{
 		Hdr:       dns.RR_Header{Name: zone, Rrtype: dns.TypeDNSKEY, Class: dns.ClassINET, Ttl: 3600},
 		Flags:     flags,
 		Protocol:  3,
-		Algorithm: dns.ECDSAP256SHA256,
+		Algorithm: alg,
+	}
+	if alg == mldsa44.Algorithm {
+		// The DNS library cannot generate this algorithm. The standard
+		// library's key is a crypto.Signer; signWith takes its seed.
+		priv, err := mldsa.GenerateKey(mldsa.MLDSA44())
+		if err != nil {
+			t.Fatalf("generate ML-DSA-44 key: %v", err)
+		}
+		k.PublicKey = base64.StdEncoding.EncodeToString(priv.PublicKey().Bytes())
+		return k, priv
+	}
+	if alg != dns.ECDSAP256SHA256 {
+		t.Fatalf("test fixture has no keys of algorithm %d", alg)
 	}
 	priv, err := k.Generate(256)
 	if err != nil {
@@ -469,6 +542,12 @@ func signWith(t *testing.T, zone string, key *dns.DNSKEY, signer crypto.Signer, 
 		Inception:   uint32(time.Now().Add(-time.Hour).Unix()),
 		KeyTag:      key.KeyTag(),
 		SignerName:  dns.Fqdn(zone),
+	}
+	if pq, ok := signer.(*mldsa.PrivateKey); ok {
+		if err := mldsa44.Sign(sig, rrs, pq.Bytes()); err != nil {
+			t.Fatalf("sign %s %s with ML-DSA-44: %v", owner, dns.TypeToString[sig.TypeCovered], err)
+		}
+		return sig
 	}
 	if err := sig.Sign(signer, rrs); err != nil {
 		t.Fatalf("sign %s %s: %v", owner, dns.TypeToString[sig.TypeCovered], err)

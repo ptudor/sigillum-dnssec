@@ -68,6 +68,29 @@ jobs:
           SIGILLUM_BIND_INTEROP: '1'
         run: go test -count=1 -timeout=10m -run '^TestBINDRSAImportInterop$' .
 
+  mldsa-interop:
+    name: ML-DSA-44 interoperability with dnspython
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
+        with:
+          go-version-file: .go-version
+          cache-dependency-path: signer/go.sum
+      - name: Install dnspython with ML-DSA-44 support
+        run: |
+          python3 -m venv "$RUNNER_TEMP/dnspython"
+          "$RUNNER_TEMP/dnspython/bin/pip" install --disable-pip-version-check 'dnspython[dnssec]==2.9.2' 'cryptography==51.0.1'
+      - name: Sign, verify and exchange keys with dnspython
+        working-directory: signer
+        env:
+          SIGILLUM_MLDSA_INTEROP: '1'
+          SIGILLUM_PYTHON: ${{ runner.temp }}/dnspython/bin/python
+        run: go test -count=1 -timeout=10m -run '^TestMLDSA44DnspythonInterop$' .
+
   packages:
     name: Build and exercise release packages
     runs-on: ubuntu-24.04
@@ -87,6 +110,8 @@ jobs:
         run: go run github.com/rhysd/actionlint/cmd/actionlint@v1.7.12 -color
       - name: Check packaging scripts
         run: shellcheck -s sh packaging/*.sh scripts/*.sh
+      - name: Check that packages shared by both modules are identical copies
+        run: sh scripts/check-shared-sources.sh
       - name: Install GoReleaser
         uses: goreleaser/goreleaser-action@a4f02ab5355a589de60d917a659ce617ed19b3de # v7.3.0
         with:

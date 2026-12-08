@@ -4,7 +4,7 @@ Get DNSSEC signing working in 10 minutes.
 
 ## Prerequisites
 
-- Go 1.27.1 (the release toolchain in `../.go-version`)
+- Go 1.27 or later (the release toolchain is the one in `../.go-version`)
 - An authoritative DNS server (NSD, BIND, Knot)
 - Access to your domain's registrar (for DS records)
 

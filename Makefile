@@ -5,7 +5,7 @@ PROJECTS = signer \
            validator
 
 .PHONY: all build build-linux build-linux-arm64 build-darwin build-darwin-arm64 build-freebsd \
-        test clean deps help
+        test check-shared clean deps help
 
 # Default target
 all: build
@@ -58,8 +58,12 @@ build-freebsd:
 	done
 	@echo "All FreeBSD amd64 builds complete."
 
+# Packages both modules need exist as identical copies, one per module.
+check-shared:
+	@sh scripts/check-shared-sources.sh
+
 # Run tests in all projects
-test:
+test: check-shared
 	@for dir in $(PROJECTS); do \
 		echo "Testing $$dir..."; \
 		$(MAKE) -C $$dir test || exit 1; \
@@ -96,6 +100,7 @@ help:
 	@echo "  build-darwin-arm64 Build all for macOS arm64 (Apple Silicon)"
 	@echo "  build-freebsd      Build all for FreeBSD amd64"
 	@echo "  test               Run tests in all projects"
+	@echo "  check-shared       Verify the shared packages are identical in both modules"
 	@echo "  clean              Remove build artifacts"
 	@echo "  deps               Update Go dependencies"
 	@echo "  release-check      Validate release configuration"

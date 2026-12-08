@@ -446,7 +446,7 @@
                 html += '<span class="record-tag">Tag: ' + key.key_tag + '</span>';
                 html += '</div>';
                 html += '<div class="record-data">' + escapeHtml(key.public_key.substring(0, 50)) + '...</div>';
-                html += '<div class="record-meta">Algorithm: ' + key.algorithm + ' | Flags: ' + key.flags + '</div>';
+                html += '<div class="record-meta">Algorithm: ' + escapeHtml(algorithmLabel(key.algorithm)) + ' | Flags: ' + key.flags + '</div>';
                 html += '</div>';
             });
         }
@@ -467,7 +467,7 @@
                 }
                 html += '</div>';
                 html += '<div class="record-data">' + escapeHtml(ds.digest.substring(0, 50)) + '...</div>';
-                html += '<div class="record-meta">Algorithm: ' + ds.algorithm + ' | Digest Type: ' + ds.digest_type + '</div>';
+                html += '<div class="record-meta">Algorithm: ' + escapeHtml(algorithmLabel(ds.algorithm)) + ' | Digest Type: ' + ds.digest_type + '</div>';
                 html += '</div>';
             });
 
@@ -482,7 +482,7 @@
                     html += '<span class="rdap-badge warning">RDAP only</span>';
                     html += '</div>';
                     html += '<div class="record-data">' + escapeHtml(ds.digest.substring(0, 50)) + '...</div>';
-                    html += '<div class="record-meta">Algorithm: ' + ds.algorithm + ' | Digest Type: ' + ds.digest_type + ' | <em>Not in DNS</em></div>';
+                    html += '<div class="record-meta">Algorithm: ' + escapeHtml(algorithmLabel(ds.algorithm)) + ' | Digest Type: ' + ds.digest_type + ' | <em>Not in DNS</em></div>';
                     html += '</div>';
                 });
             }
@@ -525,7 +525,7 @@
                 html += '</div>';
                 html += '<div class="record-meta">';
                 html += 'Valid: ' + formatDate(rrsig.inception) + ' to ' + formatDate(rrsig.expiration);
-                html += ' | Algorithm: ' + rrsig.algorithm;
+                html += ' | Algorithm: ' + escapeHtml(algorithmLabel(rrsig.algorithm));
                 html += '</div>';
                 html += '</div>';
             });
@@ -630,6 +630,13 @@
             html += '</div>';
         }
 
+        // Post-quantum paths: how the zone's DNSKEY RRset fares on each kind
+        // of validator when the DS RRset names a post-quantum algorithm.
+        if (zoneResult.post_quantum) {
+            html += '<h4>Post-Quantum Paths</h4>';
+            html += renderPostQuantum(zoneResult.post_quantum, 'the DNSKEY RRset');
+        }
+
         // Server disagreements (RA6X-018): diagnostic, never a verdict change
         if (zoneResult.disagreements && zoneResult.disagreements.length > 0) {
             html += '<h4>Server Disagreements</h4>';
@@ -725,6 +732,9 @@
         }
         if (rv.denial_proof) {
             html += renderProof('Denial of existence', rv.denial_proof);
+        }
+        if (rv.post_quantum) {
+            html += renderPostQuantum(rv.post_quantum, 'this answer');
         }
         if (rv.server_disagreements && rv.server_disagreements.length > 0) {
             rv.server_disagreements.forEach(function(d) {
@@ -871,6 +881,51 @@
             50: 'NSEC3', 51: 'NSEC3PARAM', 257: 'CAA'
         };
         return types[typeNum] || ('TYPE' + typeNum);
+    }
+
+    // IANA mnemonics of the DNSSEC algorithm numbers (the server's
+    // AlgorithmName table). A name here says nothing about support.
+    function getAlgorithmName(alg) {
+        var names = {
+            1: 'RSAMD5', 3: 'DSA', 5: 'RSASHA1', 6: 'DSA-NSEC3-SHA1',
+            7: 'RSASHA1-NSEC3-SHA1', 8: 'RSASHA256', 10: 'RSASHA512',
+            12: 'ECC-GOST', 13: 'ECDSAP256SHA256', 14: 'ECDSAP384SHA384',
+            15: 'ED25519', 16: 'ED448', 17: 'SM2SM3', 18: 'MLDSA44',
+            19: 'MTLMLDSA44', 23: 'ECC-GOST12', 253: 'PRIVATEDNS',
+            254: 'PRIVATEOID'
+        };
+        return names[alg] || '';
+    }
+
+    // "18 (MLDSA44)", or just the number when the registry has no name for it.
+    function algorithmLabel(alg) {
+        var name = getAlgorithmName(alg);
+        return name ? alg + ' (' + name + ')' : String(alg);
+    }
+
+    // One line per algorithm family: which validators it stands for, and
+    // whether subject (the DNSKEY RRset, or the answer) authenticates there.
+    function renderPostQuantum(pq, subject) {
+        function line(path, who) {
+            var algs = (path.algorithms || []).join(', ');
+            var out = '<div class="record-card">';
+            out += '<div class="record-data">';
+            out += path.valid ?
+                '<span class="ns-status secure">\u2713</span> ' :
+                '<span class="ns-status error">\u2717</span> ';
+            out += escapeHtml(algs) + ': ' + escapeHtml(subject) + (path.valid ? ' authenticates' : ' does not authenticate');
+            out += '</div>';
+            out += '<div class="record-meta">' + escapeHtml(who) + (path.error ? ' | ' + escapeHtml(path.error) : '') + '</div>';
+            out += '</div>';
+            return out;
+        }
+        var html = line(pq.post_quantum, 'The path of validators that require the post-quantum algorithm');
+        if (pq.classical) {
+            html += line(pq.classical, 'The path of validators that do not implement the post-quantum algorithm');
+        } else {
+            html += '<div class="record-card"><div class="record-meta">The DS RRset names no classical algorithm: validators that do not implement the post-quantum algorithm treat the zone as unsigned.</div></div>';
+        }
+        return html;
     }
 
     function escapeHtml(str) {

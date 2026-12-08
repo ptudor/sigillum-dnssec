@@ -15,7 +15,7 @@ Minimal, opinionated DNSSEC signing daemon for sysadmins managing zones on NSD o
 
 - Automatic signing on zone file changes or before signature expiry
 - Automatic ZSK rollover (pre-publish method); semi-automatic KSK rollover with DS record guidance
-- ED25519 by default (ECDSA P-256/P-384 also supported; RSASHA256/RSASHA512 for zones taken over from other signers); NSEC or NSEC3 denial of existence
+- ED25519 by default (ECDSA P-256/P-384 also supported; RSASHA256/RSASHA512 for zones taken over from other signers; MLDSA44, post-quantum algorithm 18, opt-in); NSEC or NSEC3 denial of existence
 - `import --keys-dir` anchors takeover at the KSK named by the parent's DS, then chooses a compatible ZSK; an incompatible served deployment is reported rather than preserved
 - Web dashboard for status and DS record copying; post-sign hooks for DNS server reload
 
@@ -25,6 +25,16 @@ Uses `github.com/miekg/dns` and `github.com/pelletier/go-toml/v2` (same TOML lib
 
 ### validator
 Web-based DNSSEC troubleshooting and validation tool with a polished UI — think DNSViz or `drill`, but in the browser, with real-time streaming results and comprehensive diagnostics.
+
+## Post-quantum (ML-DSA-44, algorithm 18)
+
+`docs/post-quantum.md` is the operator-facing description. For anyone changing the code:
+
+- `github.com/miekg/dns` v1 implements neither signing nor verification for algorithm 18. Both go through `internal/mldsa44` (built on the standard library's `crypto/mldsa`, Go 1.27+), which also builds the RFC 4034 §3.1.8.1 signed data itself. Every signature check must call the dispatcher — `signerpkg.VerifyRRSIG` in the signer, `verifyRRSIG` in the validator — never `(*dns.RRSIG).Verify` directly.
+- `signer/internal/mldsa44` and `validator/internal/mldsa44` are identical copies (the modules are separate). Change one, copy it over the other; `make check-shared` (also run by `make test` and CI) fails when they differ.
+- The tests are anchored on the example in draft-westerbaan-dnssec-mldsa (reproduced byte for byte), a differential comparison with the library's own canonicalisation, and dnspython as an outside implementation (`SIGILLUM_MLDSA_INTEROP=1`, CI job `mldsa-interop`).
+- The validator's verdict still follows RFC 6840 §5.11 (any one valid path). `validator/internal/validator/pqpaths.go` adds the per-family analysis reported as `post_quantum`; it has its own work budget and never changes a verdict.
+- DNSSEC queries advertise a 1232-byte EDNS payload size in both programs; large answers arrive over TCP.
 
 ## Common patterns
 

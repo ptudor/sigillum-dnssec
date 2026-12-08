@@ -43,6 +43,10 @@ the same name for its executable, Linux package, service, and service account.
   are also supported, and RSASHA256/RSASHA512 for zones taken over from other
   signers. Choose NSEC or NSEC3. ZSK rotation is automatic; KSK and algorithm
   rollovers expose the operator steps and parent-DS checks.
+- **Post-quantum when you choose it.** ML-DSA-44 (DNSSEC algorithm 18) is an
+  opt-in signing algorithm, and the validator verifies it and reports how
+  resolvers with and without it see a zone. Read
+  [Post-quantum DNSSEC](docs/post-quantum.md) before using it.
 - **Migration without a DS change.** `import --keys-dir` reads the key directory
   of the previous signer and anchors the takeover at the KSK named by the
   parent's DS. It chooses a compatible ZSK from the directory and can repair a
@@ -218,6 +222,7 @@ artifacts are cross-built; runtime acceptance belongs on a FreeBSD host.
 | [Signer manual](signer/README.md) | Signing, key management, registrar integration, hooks |
 | [Validator guide](validator/README.md) | HTTP API, trust anchors, resolver and proxy setup |
 | [Linux packages](docs/linux-packages.md) | Accounts, permissions, activation, upgrades, removal |
+| [Post-quantum DNSSEC](docs/post-quantum.md) | ML-DSA-44: what it costs, how to sign with it, what the validator reports |
 | [Release guide](docs/releases.md) | GitHub setup, tags, signatures, checksums, provenance |
 | [Contributing](CONTRIBUTING.md) / [Security](SECURITY.md) | Changes, diagnostics, private vulnerability reports |
 

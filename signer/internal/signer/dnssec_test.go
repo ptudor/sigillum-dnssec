@@ -18,7 +18,7 @@ import (
 // Test configuration for fast rollover testing (1 second instead of days)
 // TestKeyGeneration tests key generation for all supported algorithms
 func TestKeyGeneration(t *testing.T) {
-	algorithms := []string{"ED25519", "ECDSAP256SHA256", "ECDSAP384SHA384"}
+	algorithms := []string{"ED25519", "ECDSAP256SHA256", "ECDSAP384SHA384", "MLDSA44"}
 
 	for _, alg := range algorithms {
 		t.Run(alg, func(t *testing.T) {
@@ -428,7 +428,9 @@ func TestAlgorithmFromName(t *testing.T) {
 		{"ECDSAP384SHA384", dns.ECDSAP384SHA384, false},
 		{"RSASHA256", dns.RSASHA256, false}, // RSA is supported for zones migrated from other signers
 		{"RSASHA512", dns.RSASHA512, false},
-		{"RSASHA1", 0, true}, // SHA-1 is never signed with
+		{"MLDSA44", 18, false},  // post-quantum, opt-in
+		{"MTLMLDSA44", 0, true}, // registered (19) but not implemented
+		{"RSASHA1", 0, true},    // SHA-1 is never signed with
 		{"INVALID", 0, true},
 		{"ed25519", 0, true}, // Case sensitive
 	}
@@ -462,6 +464,8 @@ func TestAlgorithmName(t *testing.T) {
 		{dns.ECDSAP256SHA256, "ECDSAP256SHA256"},
 		{dns.ECDSAP384SHA384, "ECDSAP384SHA384"},
 		{dns.RSASHA256, "RSASHA256"},
+		{18, "MLDSA44"},
+		{19, "MTLMLDSA44"},
 		{99, "Unknown(99)"},
 	}
 
@@ -1355,7 +1359,7 @@ func TestValidateDomainName(t *testing.T) {
 
 // TestMultipleAlgorithms tests signing with different algorithms
 func TestMultipleAlgorithms(t *testing.T) {
-	algorithms := []string{"ED25519", "ECDSAP256SHA256", "ECDSAP384SHA384"}
+	algorithms := []string{"ED25519", "ECDSAP256SHA256", "ECDSAP384SHA384", "MLDSA44"}
 
 	for _, alg := range algorithms {
 		t.Run(alg, func(t *testing.T) {

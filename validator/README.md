@@ -51,6 +51,27 @@ proxy buffering disabled for `/validate`, and allow requests to remain open for
 the configured validation deadline. `base_path` supports deployment below a URL
 prefix. Trust forwarded client addresses only from your actual proxy CIDRs.
 
+## Algorithms and transport
+
+The validator verifies RSA/SHA-256, RSA/SHA-512, ECDSA P-256 and P-384, Ed25519,
+the SHA-1 RSA algorithms (with a deprecation warning), and the post-quantum
+ML-DSA-44 (algorithm 18). A delegation whose DS RRset names only algorithms it
+does not implement is reported `insecure`, with a warning naming them, rather
+than `bogus` (RFC 4035 §5.2).
+
+For a zone whose DS RRset names ML-DSA-44, the result also carries a
+`post_quantum` object, on the zone and on its `record_validation`, saying
+whether the zone and the answer authenticate through the post-quantum algorithm
+alone and through the classical one alone. The verdict needs only one valid
+path; resolvers that insist on the post-quantum path, and resolvers that do not
+implement it, each need their own. [Post-quantum DNSSEC](../docs/post-quantum.md)
+describes the cases and the warnings.
+
+Queries advertise a 1232-byte UDP payload size. A larger answer comes back
+truncated and is fetched again over TCP, as current resolvers do it, so the
+service needs outbound TCP port 53 as well as UDP. A server that truncates and
+then does not answer over TCP is reported as exactly that.
+
 ## Root trust and external services
 
 The validator reads the JSON format represented by `internal/dns.RootAnchors`.

@@ -177,17 +177,29 @@ type Anchor struct {
 	Flags          int     `json:"flags,omitempty"`
 }
 
-// AlgorithmName returns the human-readable algorithm name
+// AlgorithmName returns the IANA mnemonic of a DNSSEC algorithm number, or
+// "UNKNOWN" for a number the registry does not assign. Having a name here
+// says nothing about whether this validator can verify the algorithm.
 func AlgorithmName(alg uint8) string {
 	names := map[uint8]string{
-		5:  "RSASHA1",
-		7:  "RSASHA1-NSEC3-SHA1",
-		8:  "RSASHA256",
-		10: "RSASHA512",
-		13: "ECDSAP256SHA256",
-		14: "ECDSAP384SHA384",
-		15: "ED25519",
-		16: "ED448",
+		1:   "RSAMD5",
+		3:   "DSA",
+		5:   "RSASHA1",
+		6:   "DSA-NSEC3-SHA1",
+		7:   "RSASHA1-NSEC3-SHA1",
+		8:   "RSASHA256",
+		10:  "RSASHA512",
+		12:  "ECC-GOST",
+		13:  "ECDSAP256SHA256",
+		14:  "ECDSAP384SHA384",
+		15:  "ED25519",
+		16:  "ED448",
+		17:  "SM2SM3",
+		18:  "MLDSA44",
+		19:  "MTLMLDSA44",
+		23:  "ECC-GOST12",
+		253: "PRIVATEDNS",
+		254: "PRIVATEOID",
 	}
 	if name, ok := names[alg]; ok {
 		return name

@@ -17,7 +17,14 @@ func TestAlgorithmName(t *testing.T) {
 		{14, "ECDSAP384SHA384"},
 		{15, "ED25519"},
 		{16, "ED448"},
+		{17, "SM2SM3"},
+		{18, "MLDSA44"},
+		{19, "MTLMLDSA44"},
+		{23, "ECC-GOST12"},
+		{253, "PRIVATEDNS"},
+		{254, "PRIVATEOID"},
 		{0, "UNKNOWN"},
+		{20, "UNKNOWN"}, // unassigned
 		{99, "UNKNOWN"},
 	}
 

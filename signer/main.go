@@ -181,7 +181,7 @@ visibility at authoritative nameservers, and SOA serial consistency.`,
 
 	rolloverAlgorithmCmd := &cobra.Command{
 		Use:   "algorithm <domain> <new-algorithm>",
-		Short: "Start algorithm rollover (ED25519, ECDSAP256SHA256, ECDSAP384SHA384, RSASHA256, RSASHA512)",
+		Short: "Start algorithm rollover (" + strings.Join(signerpkg.SupportedAlgorithmNames, ", ") + ")",
 		Args:  cobra.ExactArgs(2),
 		RunE:  runRolloverAlgorithm,
 	}
@@ -1263,6 +1263,10 @@ func runAdd(cmd *cobra.Command, args []string) error {
 		}
 		fmt.Println(signerpkg.FormatDSRecordsFromKey(domain, kskKey))
 	}
+	if note := signerpkg.AlgorithmAdvisory(ksk.Algorithm); note != "" {
+		fmt.Println(note)
+		fmt.Println()
+	}
 	fmt.Println("Note: a running daemon picks up the new zone after SIGHUP (config reload).")
 
 	hookOK, _ := runPostSignHook(cfg, state, domain, zonePath)
@@ -1598,6 +1602,12 @@ func runRolloverAlgorithm(cmd *cobra.Command, args []string) error {
 
 	ds := signerpkg.ComputeDS(domain, ksk, 2) // SHA-256 digest
 
+	// What the target algorithm asks of the zone's servers, parent and
+	// resolvers comes first, ahead of the rollover's own instructions.
+	if note := signerpkg.AlgorithmAdvisory(targetAlgorithm); note != "" {
+		fmt.Println(note)
+		fmt.Println()
+	}
 	fmt.Printf("Algorithm rollover started for %s.\n", domain)
 	fmt.Printf("Old algorithm: %s\n", state.GetZone(domain).Rollover.OldAlgorithm)
 	fmt.Printf("New algorithm: %s\n\n", targetAlgorithm)

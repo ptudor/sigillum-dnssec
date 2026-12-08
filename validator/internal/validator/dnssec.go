@@ -12,6 +12,7 @@ import (
 
 	"github.com/miekg/dns"
 	dnspkg "github.com/ptudor/sigillum-dnssec/validator/internal/dns"
+	"github.com/ptudor/sigillum-dnssec/validator/internal/mldsa44"
 )
 
 // VerifyDSMatchesDNSKEY checks if a DS record matches a DNSKEY
@@ -100,16 +101,41 @@ func ComputeDSDigestFromDNSKEY(zone string, dnskey dnspkg.DNSKEYRecord, digestTy
 }
 
 // SupportedDNSKEYAlgorithm reports whether this validator can verify
-// signatures made with the given DNSSEC algorithm number (the set the
-// underlying crypto library implements: RSA/SHA-1, RSA/SHA-256, RSA/SHA-512,
-// ECDSA P-256/P-384 and Ed25519).
+// signatures made with the given DNSSEC algorithm number: RSA/SHA-1,
+// RSA/SHA-256, RSA/SHA-512, ECDSA P-256/P-384 and Ed25519 through the DNS
+// library, and ML-DSA-44 (algorithm 18) through internal/mldsa44. ML-DSA-44
+// counts only when the build can compute it; without it the algorithm is one
+// this validator does not implement, and a zone that offers nothing else is
+// insecure rather than bogus (RFC 4035 §5.2).
 func SupportedDNSKEYAlgorithm(alg uint8) bool {
 	switch alg {
 	case dns.RSASHA1, dns.RSASHA1NSEC3SHA1, dns.RSASHA256, dns.RSASHA512,
 		dns.ECDSAP256SHA256, dns.ECDSAP384SHA384, dns.ED25519:
 		return true
+	case mldsa44.Algorithm:
+		return mldsa44.Available() == nil
 	}
 	return false
+}
+
+// IsPostQuantumAlgorithm reports whether alg is a post-quantum algorithm this
+// validator verifies. MTL-ML-DSA-44 (algorithm 19) is post-quantum too, but
+// it is not implemented here and is handled like any other unsupported
+// algorithm.
+func IsPostQuantumAlgorithm(alg uint8) bool {
+	return alg == mldsa44.Algorithm && SupportedDNSKEYAlgorithm(alg)
+}
+
+// verifyRRSIG verifies sig over rrset under key: through internal/mldsa44 for
+// ML-DSA-44, which the DNS library does not implement, and through the
+// library for every other algorithm. Both apply the same RFC 4035 §5.3.1
+// conditions to the signature, the key and the RRset. Every cryptographic
+// check in this package goes through here.
+func verifyRRSIG(sig *dns.RRSIG, key *dns.DNSKEY, rrset []dns.RR) error {
+	if sig.Algorithm == mldsa44.Algorithm {
+		return mldsa44.Verify(sig, key, rrset)
+	}
+	return sig.Verify(key, rrset)
 }
 
 // SupportedDSDigestType reports whether this validator can compute the given
@@ -505,7 +531,7 @@ func verifyDNSKEYRRSIGOne(zone string, dnskeys []dnspkg.DNSKEYRecord, rrsigRecor
 			lastErr = fmt.Errorf("failed to reconstruct signing key: %w", err)
 			continue
 		}
-		if err := rrsig.Verify(signingKey, rrset); err != nil {
+		if err := verifyRRSIG(rrsig, signingKey, rrset); err != nil {
 			lastErr = fmt.Errorf("DNSKEY RRSIG cryptographic verification failed: %w", err)
 			continue
 		}
@@ -626,7 +652,7 @@ func VerifyDenialRRSIGFromResponse(rawResponse []byte, typeCovered uint16, dnske
 					lastErr = fmt.Errorf("failed to reconstruct signing key: %w", err)
 					continue
 				}
-				if err := sig.Verify(signingKey, rrset); err != nil {
+				if err := verifyRRSIG(sig, signingKey, rrset); err != nil {
 					lastErr = fmt.Errorf("cryptographic verification failed: %w", err)
 					continue
 				}

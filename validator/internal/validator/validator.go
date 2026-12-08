@@ -36,6 +36,12 @@ type Validator struct {
 	// budget is the live accounting for the validation in progress (RA6X-052).
 	verificationBudget int64
 	budget             *VerifyBudget
+	// pqBudget is the separate allowance of the post-quantum path analysis
+	// (pqpaths.go), so that analysis can never spend the work the verdict
+	// depends on. pqAnalysisLimit overrides its size; zero means
+	// postQuantumAnalysisBudget.
+	pqBudget        *VerifyBudget
+	pqAnalysisLimit int64
 }
 
 // SetVerificationBudget sets the cryptographic work budget (signature
@@ -221,6 +227,11 @@ func (v *Validator) validateWithCache(ctx context.Context, domain string, depth 
 			limit = DefaultVerificationBudget
 		}
 		v.budget = newVerifyBudget(ctx, limit)
+		analysisLimit := v.pqAnalysisLimit
+		if analysisLimit <= 0 {
+			analysisLimit = postQuantumAnalysisBudget
+		}
+		v.pqBudget = newVerifyBudget(ctx, analysisLimit)
 	}
 
 	// Discover actual zone cuts instead of assuming every label is a zone
@@ -362,9 +373,18 @@ func (v *Validator) validateWithCache(ctx context.Context, domain string, depth 
 	}
 	if lastStatus == StatusSecure && len(result.Chain) > 0 {
 		leafZone := &result.Chain[len(result.Chain)-1]
-		recordValidation := v.verifyActualRecord(ctx, domain, leafZone.Zone, leafZone.DNSKEY)
+		recordValidation, leafResponse := v.queryAndVerifyLeaf(ctx, domain, leafZone.Zone, leafZone.DNSKEY)
 		if recordValidation != nil {
 			leafZone.RecordValidation = recordValidation
+			// When the zone's DS RRset names a post-quantum algorithm, say how
+			// this answer fares on each kind of validator. The verdict below
+			// is unaffected.
+			pq, incomplete := v.leafPostQuantumStatus(leafZone, recordValidation, leafResponse, domain)
+			recordValidation.PostQuantum = pq
+			if incomplete != "" {
+				leafZone.Warnings = append(leafZone.Warnings, "post-quantum path analysis of the answer was not completed: "+incomplete)
+			}
+			leafZone.Warnings = append(leafZone.Warnings, leafPostQuantumWarnings(leafZone, recordValidation)...)
 			// A wildcard-synthesized answer without a verified closest-encloser proof is
 			// not a fully verified denial of a direct match (RFC 4035 §5.3.4); surface it
 			// rather than letting the chain read as fully verified on the record signature.
@@ -860,8 +880,16 @@ func canonicalRRString(rr dns.RR) string {
 
 // verifyActualRecord queries and verifies the actual record (A, AAAA, etc.) RRSIG
 func (v *Validator) verifyActualRecord(ctx context.Context, domain, zone string, dnskeys []dnspkg.DNSKEYRecord) *RecordValidation {
+	validation, _ := v.queryAndVerifyLeaf(ctx, domain, zone, dnskeys)
+	return validation
+}
+
+// queryAndVerifyLeaf is verifyActualRecord that also returns the authoritative
+// response the validation was derived from (nil when none was obtained), so
+// the same answer can be examined again without asking the servers twice.
+func (v *Validator) queryAndVerifyLeaf(ctx context.Context, domain, zone string, dnskeys []dnspkg.DNSKEYRecord) (*RecordValidation, *dnspkg.QueryResult) {
 	if len(dnskeys) == 0 {
-		return nil // Can't verify without zone DNSKEY
+		return nil, nil // Can't verify without zone DNSKEY
 	}
 
 	// Get nameservers for the zone: the bounded, de-duplicated set
@@ -874,14 +902,14 @@ func (v *Validator) verifyActualRecord(ctx context.Context, domain, zone string,
 			Name:       NormalizeDomain(domain),
 			RecordType: v.leafTypeName(),
 			Error:      fmt.Sprintf("failed to resolve nameservers: %v", err),
-		}
+		}, nil
 	}
 	if nsSet.Truncated() {
 		return &RecordValidation{
 			Name:       NormalizeDomain(domain),
 			RecordType: v.leafTypeName(),
 			Error:      fmt.Sprintf("failed to resolve nameservers: the nameserver set exceeds the fan-out bounds (%s)", strings.Join(nsSet.Truncation, "; ")),
-		}
+		}, nil
 	}
 	nsAddresses := nsSet.Addresses
 
@@ -895,7 +923,7 @@ func (v *Validator) verifyActualRecord(ctx context.Context, domain, zone string,
 			Name:       NormalizeDomain(domain),
 			RecordType: v.leafTypeName(),
 			Error:      fmt.Sprintf("failed to query %s record from authoritative servers", v.leafTypeName()),
-		}
+		}, nil
 	}
 
 	validation := &RecordValidation{
@@ -903,7 +931,14 @@ func (v *Validator) verifyActualRecord(ctx context.Context, domain, zone string,
 		RecordType:          v.leafTypeName(),
 		ServerDisagreements: disagreements,
 	}
+	return v.verifyLeafResponse(validation, queryResult, domain, zone, dnskeys), queryResult
+}
 
+// verifyLeafResponse authenticates the answer for domain carried by
+// queryResult under dnskeys and records the outcome on validation. It asks no
+// server anything: the post-quantum path analysis repeats it over the same
+// response with one algorithm family's keys at a time.
+func (v *Validator) verifyLeafResponse(validation *RecordValidation, queryResult *dnspkg.QueryResult, domain, zone string, dnskeys []dnspkg.DNSKEYRecord) *RecordValidation {
 	// Check for NXDOMAIN/NODATA with NSEC/NSEC3 proofs. Only Answer/Authority
 	// records are denial candidates; Additional is never evidence (RA6X-007).
 	// An NXDOMAIN that carries an alias at the queried name is not a denial
@@ -1534,6 +1569,9 @@ func (v *Validator) validateZone(ctx context.Context, zone string, hierarchy []s
 	// is fixed first and its key identity is then required of every server's
 	// DNSKEY response below.
 	var trust func(keys []dnspkg.DNSKEYRecord) (*ChainLink, []dnspkg.DNSKEYRecord, error)
+	// chainDS is the authenticated, supported DS RRset the zone chains to
+	// (empty for the root, whose trust comes from the pinned anchors).
+	var chainDS []dnspkg.DSRecord
 
 	if zone == "." {
 		// Root zone - verify DNSKEYs against the trust anchors (digest match).
@@ -1630,6 +1668,7 @@ func (v *Validator) validateZone(ctx context.Context, zone string, hierarchy []s
 			result.QueryTimeNs = time.Since(start).Nanoseconds()
 			return result, nil
 		}
+		chainDS = supportedDS
 
 		trust = func(keys []dnspkg.DNSKEYRecord) (*ChainLink, []dnspkg.DNSKEYRecord, error) {
 			keys = dedupeKeys(keys)
@@ -1718,6 +1757,16 @@ func (v *Validator) validateZone(ctx context.Context, zone string, hierarchy []s
 	// Judge every queried server against the authenticated chain (RA6X-018).
 	v.judgeDNSKEYServers(result, serverResults, zone, result.DNSKEY, authenticatedKeys)
 	applyServerResults()
+
+	// When the DS RRset names a post-quantum algorithm, report how the zone
+	// fares on each kind of validator (pqpaths.go). The zone is authenticated
+	// at this point and stays so whatever this finds.
+	pq, incomplete := v.zonePostQuantumStatus(chainDS, result.DNSKEY, zone, serverResults[chosen].Response)
+	result.PostQuantum = pq
+	if incomplete != "" {
+		result.Warnings = append(result.Warnings, "post-quantum path analysis was not completed: "+incomplete)
+	}
+	result.Warnings = append(result.Warnings, zonePostQuantumWarnings(pq)...)
 
 	// RFC 4034 §3.1.3: Detect wildcard synthesis (informational)
 	if rrsig := FindRRSIGForType(dns.TypeDNSKEY, result.RRSIG); rrsig != nil {

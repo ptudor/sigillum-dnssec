@@ -53,7 +53,7 @@ Minimal external dependencies following project conventions:
 - `github.com/prometheus/client_golang` - Prometheus metrics
 - Standard library for everything else
 
-Go version: 1.21+ (required for `log/slog`)
+Go version: 1.27+ (required for `crypto/mldsa`, which `internal/mldsa44` builds on)
 
 ---
 
@@ -223,7 +223,7 @@ For each zone, capture and display:
 | **RRSIG records** | Signatures over each RRset |
 | **NSEC/NSEC3** | Authenticated denial of existence |
 | **Key tags** | Numeric identifiers linking DS → DNSKEY |
-| **Algorithms** | Cryptographic algorithm (8=RSA/SHA-256, 13=ECDSA P-256, 15=Ed25519) |
+| **Algorithms** | Cryptographic algorithm (8=RSA/SHA-256, 13=ECDSA P-256, 15=Ed25519, 18=ML-DSA-44) |
 | **Signature validity** | inception/expiration timestamps |
 | **Chain of trust** | Visual representation of DS → DNSKEY linkage |
 
@@ -868,8 +868,9 @@ validator/
 │   ├── config/   config.go                                   # Config + loaders (TOML, env fallback), Validate
 │   ├── metrics/  metrics.go                                  # Prometheus/expvar collectors + Record*/Register*
 │   ├── dns/      anchors.go query.go resolver.go types.go    # DNS queries, resolver, root-anchor auth (leaf)
+│   ├── mldsa44/  mldsa44.go signeddata.go                    # DNSSEC algorithm 18 (ML-DSA-44); identical copy of the signer's (leaf)
 │   ├── rdap/     client.go types.go                          # RDAP registrable-domain client (leaf)
-│   ├── validator/ validator.go chain.go dnssec.go nsec.go result.go warnings.go  # validation engine (uses dns+rdap)
+│   ├── validator/ validator.go chain.go dnssec.go nsec.go pqpaths.go result.go warnings.go  # validation engine (uses dns+rdap+mldsa44)
 │   └── heartbeat/ heartbeat.go                               # AnyStatus heartbeat client (leaf, own local Config)
 │
 ├── static/       index.html style.css app.js                 # embedded SPA (go:embed)

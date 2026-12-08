@@ -19,6 +19,7 @@ signing BIND-style zone files and managing their keys.
 - **Automatic ZSK rollover** — pre-publish method, no human intervention
 - **Semi-automatic KSK rollover** — generates keys, tells you what DS to publish
 - **ED25519 by default** — smaller signatures, faster validation (ECDSA P-256/P-384 also supported)
+- **Post-quantum, opt-in** — ML-DSA-44 (algorithm 18); see [Post-quantum DNSSEC](../docs/post-quantum.md)
 - **NSEC or NSEC3** — configurable denial of existence
 - **Web dashboard** — see status, copy DS records for registrars
 - **JSON status output** — for scripting and monitoring
@@ -83,7 +84,7 @@ data_dir = "/var/lib/sigillum-signer"
 poll_interval = "5m"
 
 [dnssec]
-algorithm = "ED25519"           # or ECDSAP256SHA256, ECDSAP384SHA384 (RSASHA256/RSASHA512 for migrated zones)
+algorithm = "ED25519"           # or ECDSAP256SHA256, ECDSAP384SHA384 (RSASHA256/RSASHA512 for migrated zones; MLDSA44 is post-quantum, see docs/post-quantum.md)
 ksk_lifetime = "5y"             # How long before KSK rollover reminder
 zsk_lifetime = "90d"            # ZSK rolls automatically
 signature_validity = "14d"     # How long signatures are valid (1h–366d; the whole window must fit RFC 1982 serial arithmetic)
@@ -296,7 +297,8 @@ signing with them buys nothing.
 
 The key files sigillum-signer writes are in the same BIND private-key format
 (`Private-key-format: v1.3`) — RSA keys in the multi-field layout, ED25519 keys
-as the 32-byte seed that BIND, ldns and RFC 8080 use — so they can be read back
+as the 32-byte seed that BIND, ldns and RFC 8080 use, ML-DSA-44 keys as the
+32-byte seed of the draft's example — so they can be read back
 by those tools for recovery or migration; the DNSKEY and DS never change. Files
 written by older versions stored Go's 64-byte expanded ED25519 key and remain
 readable by sigillum-signer; they are not rewritten in place. A key passes
@@ -377,7 +379,8 @@ rollover never shortens the wait.
 
 ### Algorithm Rollover
 
-To change algorithms (e.g., ECDSA to ED25519), use the algorithm rollover command:
+To change algorithms (e.g., ECDSA to ED25519, or ED25519 to the post-quantum
+MLDSA44 and back), use the algorithm rollover command:
 
 ```bash
 # Start algorithm rollover (generates new keys with target algorithm)
@@ -541,8 +544,11 @@ Access at `http://127.0.0.1:8053` (or your configured address). For public acces
 | ECDSA P-384 | `ECDSAP384SHA384` | Higher security margin |
 | RSA/SHA-256 | `RSASHA256` | For zones taken over from other signers, or registrars that accept nothing else; new keys are 2048-bit |
 | RSA/SHA-512 | `RSASHA512` | As RSASHA256 |
+| ML-DSA-44 | `MLDSA44` | Post-quantum (algorithm 18). Opt-in: most resolvers treat a zone signed only with it as unsigned, and every signed answer needs TCP |
 
 ED25519 (algorithm 15) has excellent resolver support but some registrars may not accept it. Check your registrar before choosing. RSASHA1 and RSASHA1-NSEC3-SHA1 keys can be read (`import` lists them) but are never signed with: validating resolvers no longer treat SHA-1 signatures as secure.
+
+ML-DSA-44 signatures are 2420 bytes and keys 1312 bytes. Read [Post-quantum DNSSEC](../docs/post-quantum.md) before choosing it: it explains what to check on your nameservers and at your registrar first, and how to roll a zone to it and back.
 
 ## File Locations
 

@@ -1,9 +1,10 @@
 module github.com/ptudor/sigillum-dnssec/signer
 
-go 1.26.0
+go 1.27.0
 
 // Use the release toolchain from .go-version when Go selects a toolchain.
-// The go directive above records the minimum required by dependencies.
+// The go directive above is the minimum the source needs: crypto/mldsa, which
+// implements DNSSEC algorithm 18 (ML-DSA-44), first shipped in Go 1.27.
 toolchain go1.27.4
 
 // Imported zones may still depend on legacy RSA keys below Go's modern

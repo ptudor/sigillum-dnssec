@@ -28,9 +28,19 @@ type semZone struct {
 
 func newSemZone(t *testing.T, mode string, zoneText string) *semZone {
 	t.Helper()
+	return newSemZoneWithAlgorithm(t, mode, "", zoneText)
+}
+
+// newSemZoneWithAlgorithm is newSemZone signing with the named algorithm; an
+// empty name keeps the fixture's default.
+func newSemZoneWithAlgorithm(t *testing.T, mode, algorithm, zoneText string) *semZone {
+	t.Helper()
 	dataDir := t.TempDir()
 	cfg := dnssectest.Config(t, dataDir)
 	cfg.DNSSEC.NSECVersion = mode
+	if algorithm != "" {
+		cfg.DNSSEC.Algorithm = algorithm
+	}
 	domain := "example.com"
 	zonePath := filepath.Join(dataDir, "example.com.zone")
 	if err := os.WriteFile(zonePath, []byte(zoneText), 0644); err != nil {
@@ -162,7 +172,7 @@ func independentVerify(t *testing.T, records []dns.RR, expectUnsigned map[wireRR
 				if dk.KeyTag() != sig.KeyTag || dk.Algorithm != sig.Algorithm {
 					continue
 				}
-				if err := wireSig.Verify(dk, norm); err == nil {
+				if err := VerifyRRSIG(wireSig, dk, norm); err == nil {
 					verified = true
 				}
 			}

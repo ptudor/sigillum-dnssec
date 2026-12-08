@@ -565,7 +565,7 @@ func evalRRSIGCover(answer []dns.RR, covered uint16, keys []*dns.DNSKEY, now tim
 			}
 			continue
 		}
-		if err := rrsig.Verify(key, rrset); err != nil {
+		if err := signerpkg.VerifyRRSIG(rrsig, key, rrset); err != nil {
 			if !e.valid {
 				e.broken = true
 			}
@@ -849,6 +849,15 @@ func (v *Validator) resolverReachable() bool {
 	return err == nil
 }
 
+// ednsUDPSize is the UDP payload size the direct probes advertise. 1232
+// bytes is the DNS Flag Day 2020 value that current resolvers and servers
+// default to (RFC 9715 recommends at most 1400): an answer that does not fit
+// comes back truncated and is retried over TCP, instead of arriving as IP
+// fragments that many paths drop silently. A larger value mattered little
+// while answers were small; with ML-DSA-44 a single signature is 2420 bytes,
+// so every signed answer of such a zone is in the range that would fragment.
+const ednsUDPSize = 1232
+
 // queryDirect sends a DNS query directly to a specific authoritative server
 // with the DO (DNSSEC OK) bit set. The answer must echo the question asked,
 // be NOERROR and be authoritative (RDAYBLUEX-003): a referral, a lame or
@@ -862,7 +871,7 @@ var directExchange = exchangeTC
 func queryDirect(server, qname string, qtype uint16, timeout time.Duration) (*dns.Msg, error) {
 	m := new(dns.Msg)
 	m.SetQuestion(dns.Fqdn(qname), qtype)
-	m.SetEdns0(4096, true) // DO bit for DNSSEC records
+	m.SetEdns0(ednsUDPSize, true) // DO bit for DNSSEC records
 	m.RecursionDesired = false
 
 	c := &dns.Client{Timeout: timeout}

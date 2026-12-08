@@ -167,7 +167,7 @@ func verifyRRsetInRecords(b *VerifyBudget, scan []dns.RR, typeCovered uint16, ke
 			if err := b.charge(1); err != nil {
 				return nil, err
 			}
-			if err := sig.Verify(signingKey, rrset); err != nil {
+			if err := verifyRRSIG(sig, signingKey, rrset); err != nil {
 				lastErr = fmt.Errorf("cryptographic RRset verification failed: %w", err)
 				continue
 			}

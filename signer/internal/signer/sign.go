@@ -24,6 +24,7 @@ import (
 	"github.com/miekg/dns"
 	"github.com/ptudor/sigillum-dnssec/signer/internal/config"
 	"github.com/ptudor/sigillum-dnssec/signer/internal/fsutil"
+	"github.com/ptudor/sigillum-dnssec/signer/internal/mldsa44"
 )
 
 // Signer handles DNSSEC signing operations
@@ -1453,7 +1454,7 @@ func (s *Signer) verifySignedZoneWithModel(m *zoneModel, domain string, input, s
 			if dk.Algorithm != sig.Algorithm {
 				continue
 			}
-			if err := sig.Verify(dk, wire); err == nil {
+			if err := VerifyRRSIG(sig, dk, wire); err == nil {
 				signer = dk
 				break
 			} else {
@@ -1776,6 +1777,11 @@ func (s *Signer) signRRSIGWithAlgorithm(rrsig *dns.RRSIG, rrset []dns.RR, key *d
 			return err
 		}
 		return rrsig.Sign(rsaKey, rrset)
+	case mldsa44.Algorithm:
+		// The DNS library has no ML-DSA; mldsa44 signs the RRSIG exactly as
+		// createRRSIG filled it in, so the Labels check in signRRSIG holds
+		// trivially.
+		return mldsa44.Sign(rrsig, rrset, privateKey)
 	default:
 		return fmt.Errorf("unsupported algorithm: %d", key.Algorithm)
 	}

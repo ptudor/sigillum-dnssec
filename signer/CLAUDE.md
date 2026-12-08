@@ -156,7 +156,7 @@ poll_interval = "5m"
 
 # DNSSEC parameters
 [dnssec]
-algorithm = "ED25519"          # Smaller signatures, faster; fall back to ECDSAP256SHA256 if registrar doesn't support alg 15. RSASHA256/RSASHA512 exist for zones taken over from other signers; SHA-1 algorithms are never signed with
+algorithm = "ED25519"          # Smaller signatures, faster; fall back to ECDSAP256SHA256 if registrar doesn't support alg 15. RSASHA256/RSASHA512 exist for zones taken over from other signers; SHA-1 algorithms are never signed with. MLDSA44 (post-quantum, algorithm 18) is opt-in: read ../docs/post-quantum.md first
 ksk_lifetime = "5y"            # 1y, 3y, 5y — how long before rollover reminder
 zsk_lifetime = "90d"           # ZSK rolls automatically, no registrar interaction
 signature_validity = "14d"     # How long signatures are valid (1h–366d; the whole window must fit RFC 1982 serial arithmetic)
@@ -599,13 +599,14 @@ internal/
     state/           # State/ZoneState/KeyState/RolloverState, JSON persistence
     fsutil/          # ownership-aware atomic writes, CopyFile (leaf, no deps)
     metrics/         # Prometheus + expvar collectors, Record*/UpdateZoneMetrics
+    mldsa44/         # DNSSEC algorithm 18 (ML-DSA-44): signed data, sign, verify (leaf; identical copy in the validator)
     signer/          # Signer, KeyGenerator, RolloverManager — signing/keys/rollover
     registrar/       # Registrar interface, Dynadot adapter, rate limiter, DS diff
     validate/        # internet DNSSEC Validator + result types
     dnssectest/      # shared test fixtures (Config) — imported only by test files
 ```
 
-Dependency direction (leaves first): `fsutil` → `config` → `state` →
+Dependency direction (leaves first): `fsutil`/`mldsa44` → `config` → `state` →
 `metrics`/`signer` → `registrar` → `validate` → root. The root package and
 `internal/signer` white-box tests share fixtures via `internal/dnssectest` to
 avoid a test import cycle. Test files live beside the code they exercise:

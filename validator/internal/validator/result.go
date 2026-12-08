@@ -53,6 +53,7 @@ type ZoneResult struct {
 	DSValidation     *DSValidation      `json:"ds_validation,omitempty"`     // DS RRSIG verification from parent
 	RDAPSecureDNS    *RDAPSecureDNS     `json:"rdap_secure_dns,omitempty"`   // RDAP DS record verification
 	ChainLink        *ChainLink         `json:"chain_link,omitempty"`
+	PostQuantum      *PostQuantumStatus `json:"post_quantum,omitempty"` // per-family paths when the DS RRset names a post-quantum algorithm
 	Disagreements    []Disagreement     `json:"disagreements,omitempty"`
 	Warnings         []string           `json:"warnings,omitempty"`
 	Errors           []string           `json:"errors,omitempty"`
@@ -197,7 +198,10 @@ type RecordValidation struct {
 	ServerDisagreements   []string   `json:"server_disagreements,omitempty"`    // per-server leaf-answer disagreements (R-100)
 	Target                string     `json:"target,omitempty"`                  // authenticated alias target (CNAME/DNAME) — RA6X-014/015
 	SynthesizedFrom       string     `json:"synthesized_from,omitempty"`        // DNAME owner the CNAME was synthesized from — RA6X-014
-	Error                 string     `json:"error,omitempty"`
+	// PostQuantum reports how the answer fares on each algorithm family when
+	// the zone's DS RRset names a post-quantum algorithm (pqpaths.go).
+	PostQuantum *PostQuantumStatus `json:"post_quantum,omitempty"`
+	Error       string             `json:"error,omitempty"`
 }
 
 // DSValidation represents validation of DS record signature from parent

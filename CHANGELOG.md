@@ -2,6 +2,39 @@
 
 ## Unreleased
 
+Post-quantum DNSSEC: ML-DSA-44, algorithm 18 (`MLDSA44`), in both programs.
+[docs/post-quantum.md](docs/post-quantum.md) explains what it costs a zone
+today and how to use it.
+
+- Signer: `MLDSA44` is a signing algorithm — for new zones through
+  `algorithm = "MLDSA44"`, for existing ones through `rollover algorithm`
+  (to it and back), and for keys taken over with `import --keys-dir`. It is
+  opt-in and ED25519 remains the default. Private keys are stored as the
+  32-byte seed in the usual BIND-format file. `add` and `rollover algorithm`
+  print what the algorithm asks of the zone's nameservers, parent and
+  resolvers.
+- Validator: algorithm 18 is verified from the DS record to the answer. For a
+  zone whose DS RRset names it, the result carries a `post_quantum` object (on
+  the zone and on `record_validation`) saying whether the zone and the answer
+  authenticate through the post-quantum algorithm alone and through the
+  classical one alone, with a warning when resolvers that require the
+  post-quantum path, or resolvers that do not implement it, would reject what
+  the RFC 6840 verdict accepts. The verdict itself is unchanged.
+- Validator: algorithm numbers are shown with their IANA mnemonics, including
+  17 (`SM2SM3`), 19 (`MTLMLDSA44`) and 23 (`ECC-GOST12`), which remain
+  unsupported and make a zone that offers nothing else insecure, as before.
+- Both programs advertise a 1232-byte EDNS UDP payload size in DNSSEC queries
+  instead of 4096. A larger answer is truncated and fetched over TCP, as
+  current resolvers do, rather than arriving as IP fragments. Servers that do
+  not answer on TCP port 53 are now seen failing for such answers; the
+  validator reports "the UDP answer was truncated and the retry over TCP
+  failed".
+- Building either module now requires Go 1.27 or later (`crypto/mldsa`).
+- New `internal/mldsa44` package, kept as identical copies in both modules;
+  `make check-shared` (run by `make test` and CI) fails when they differ. CI
+  gains an `mldsa-interop` job in which dnspython verifies zones the signer
+  produced and the signer takes over keys and zones dnspython produced.
+
 - Build both services with Go 1.27.4 and update `golang.org/x/net` to
   v0.62.0, addressing the standard-library and network-module advisories
   reported by the scheduled security checks.
