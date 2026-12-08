@@ -5,9 +5,9 @@ data_dir = "/var/lib/sigillum-signer"
 poll_interval = "5m"
 
 [dnssec]
-# ED25519 is the recommendation. Also: ECDSAP256SHA256, ECDSAP384SHA384,
-# RSASHA256 and RSASHA512 (for zones taken over from other signers), and the
-# post-quantum MLDSA44, whose costs are in post-quantum.md.
+# ED25519 is the interoperability-oriented default. Also: ECDSAP256SHA256,
+# ECDSAP384SHA384, RSASHA256 and RSASHA512, and the opt-in post-quantum
+# MLDSA44, whose deployment tradeoffs are in post-quantum.md.
 algorithm = "ED25519"
 ksk_lifetime = "5y"
 zsk_lifetime = "90d"

@@ -56,7 +56,8 @@ observed at the authoritative servers.
 Without --keys-dir, --ksk and --zsk name the two key files directly, as paths
 without the .key/.private extension.
 
-Supported algorithms: ED25519, ECDSA P-256/P-384, RSASHA256 and RSASHA512.
+Supported algorithms: ED25519, ECDSA P-256/P-384, RSASHA256, RSASHA512 and
+ML-DSA-44.
 Keys using SHA-1 (RSASHA1, RSASHA1-NSEC3-SHA1) are listed but refused, since
 validating resolvers no longer treat SHA-1 signatures as secure.
 

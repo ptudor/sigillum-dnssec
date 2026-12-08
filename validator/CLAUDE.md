@@ -223,7 +223,7 @@ For each zone, capture and display:
 | **RRSIG records** | Signatures over each RRset |
 | **NSEC/NSEC3** | Authenticated denial of existence |
 | **Key tags** | Numeric identifiers linking DS → DNSKEY |
-| **Algorithms** | Cryptographic algorithm (8=RSA/SHA-256, 13=ECDSA P-256, 15=Ed25519, 18=ML-DSA-44) |
+| **Algorithms** | Cryptographic algorithm (8=RSA/SHA-256, 13=ECDSA P-256, 15=ED25519, 18=ML-DSA-44) |
 | **Signature validity** | inception/expiration timestamps |
 | **Chain of trust** | Visual representation of DS → DNSKEY linkage |
 

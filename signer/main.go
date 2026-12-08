@@ -434,15 +434,33 @@ func loadConfigStateLocked() (cfg *config.Config, state *statepkg.State, unlock 
 	return cfg, state, lock.release, nil
 }
 
-// preflightConfigAppend verifies the config file can be opened for append.
-// Used by `add` to fail fast before generating keys or signing a zone when
-// the daemon user can't write to the config file.
+// preflightConfigAppend verifies both that the config file can be opened and
+// that its directory permits the create/remove transaction required by
+// WriteConfigFileAtomic. Checking the file alone is insufficient: a service
+// account may own config.toml inside a root-owned 0755 directory and therefore
+// be able to append in place but unable to create the atomic replacement.
+// Used by `add` and `import` to fail before generating or staging keys.
 func preflightConfigAppend(path string) error {
 	f, err := os.OpenFile(path, os.O_APPEND|os.O_WRONLY, 0)
 	if err != nil {
 		return err
 	}
-	return f.Close()
+	if err := f.Close(); err != nil {
+		return err
+	}
+	tmp, err := os.CreateTemp(filepath.Dir(path), "."+filepath.Base(path)+".preflight.*")
+	if err != nil {
+		return fmt.Errorf("creating an atomic replacement beside the config: %w", err)
+	}
+	name := tmp.Name()
+	if err := tmp.Close(); err != nil {
+		_ = os.Remove(name)
+		return fmt.Errorf("closing config preflight file: %w", err)
+	}
+	if err := os.Remove(name); err != nil {
+		return fmt.Errorf("removing config preflight file: %w", err)
+	}
+	return nil
 }
 
 // runPostSignHook fires the configured post-sign hook synchronously for one
@@ -690,10 +708,19 @@ func unwindAdd(cfg *config.Config, state *statepkg.State, domain string, generat
 				"domain", domain, "role", role, "generated_key_tag", ks.ID)
 			continue
 		}
-		for _, ext := range []string{".key", ".private"} {
-			p := filepath.Join(keysDir, domain+"."+role+ext)
-			if err := os.Remove(p); err != nil && !os.IsNotExist(err) {
-				slog.Warn("[CLI] Rollback: failed to remove key file", "path", p, "error", err)
+		// SaveKeyFiles keeps both the live pair and the immutable tag-named
+		// generation used by rollover recovery. This transaction minted both;
+		// leaving the tagged private key behind after a failed fresh add is an
+		// unnecessary orphan and makes a retry look like a key-tag collision.
+		for _, base := range []string{
+			filepath.Join(keysDir, fmt.Sprintf("%s.%s.%d", domain, role, ks.ID)),
+			filepath.Join(keysDir, domain+"."+role),
+		} {
+			for _, ext := range []string{".key", ".private"} {
+				p := base + ext
+				if err := os.Remove(p); err != nil && !os.IsNotExist(err) {
+					slog.Warn("[CLI] Rollback: failed to remove key file", "path", p, "error", err)
+				}
 			}
 		}
 	}
@@ -1492,9 +1519,9 @@ func runParallelEnable(cmd *cobra.Command, args []string) error {
 	if reg, regErr := registrar.RegistrarFor(cfg, domain); regErr == nil && reg != nil && registrarAutoPublish(cfg, reg.Name()) {
 		fmt.Printf("Registrar automation offers it to %s then. If the registrar refuses algorithm %d, the DS is recorded as withheld and nothing else is affected.\n", reg.Name(), parallelKSK.Algorithm)
 	}
-	fmt.Println("The zone can remain dual-signed without that DS; the classical parent path continues to validate, while direct authoritative checks can exercise the parallel signatures.")
+	fmt.Println("The zone can remain dual-signed without that DS; its existing primary parent trust path is unchanged, while direct authoritative checks can exercise the parallel signatures.")
 	fmt.Printf("To keep the DS away from the parent on purpose, run: sigillum-signer parallel ds %s withhold\n", domain)
-	if note := signerpkg.AlgorithmAdvisory(algorithm); note != "" {
+	if note := signerpkg.ParallelAlgorithmAdvisory(algorithm); note != "" {
 		fmt.Println()
 		fmt.Println(note)
 	}

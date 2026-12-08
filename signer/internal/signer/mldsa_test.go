@@ -617,7 +617,7 @@ func TestAlgorithmAdvisory(t *testing.T) {
 	for _, name := range SupportedAlgorithmNames {
 		note := AlgorithmAdvisory(name)
 		if name == "MLDSA44" {
-			for _, want := range []string{"algorithm 18", "unsigned", "TCP", "DS record", "2420", "1312"} {
+			for _, want := range []string{"algorithm 18", "only signing algorithm", "unsigned", "TCP", "delegated trust path", "2420", "1312"} {
 				if !strings.Contains(note, want) {
 					t.Fatalf("the MLDSA44 advisory does not mention %q:\n%s", want, note)
 				}
@@ -626,6 +626,28 @@ func TestAlgorithmAdvisory(t *testing.T) {
 		}
 		if note != "" {
 			t.Fatalf("%s has an advisory: %q", name, note)
+		}
+	}
+}
+
+func TestParallelAlgorithmAdvisory(t *testing.T) {
+	for _, name := range SupportedAlgorithmNames {
+		note := ParallelAlgorithmAdvisory(name)
+		if name == "MLDSA44" {
+			for _, want := range []string{"algorithm 18", "primary", "optional", "TCP", "post-quantum chain", "2420", "1312"} {
+				if !strings.Contains(note, want) {
+					t.Fatalf("the parallel MLDSA44 advisory does not mention %q:\n%s", want, note)
+				}
+			}
+			for _, wrong := range []string{"zone signed only", "parent zone has to accept"} {
+				if strings.Contains(note, wrong) {
+					t.Fatalf("the parallel MLDSA44 advisory contains single-algorithm warning %q:\n%s", wrong, note)
+				}
+			}
+			continue
+		}
+		if note != "" {
+			t.Fatalf("%s has a parallel advisory: %q", name, note)
 		}
 	}
 }

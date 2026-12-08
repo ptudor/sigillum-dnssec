@@ -25,6 +25,9 @@ parallel mode on production zones.
 
 On December 2, the
 [NSA called for an immediate acceleration of post-quantum migration](https://www.nsa.gov/Press-Room/Press-Releases-Statements/Press-Release-View/Article/4662430/nsa-advises-immediate-transition-to-post-quantum-cryptography-to-protect-nation/).
+Its advisory, PP-26-4956, is guidance for owners, operators and vendors of US
+National Security Systems (NSS); it is not a DNSSEC profile or a claim that
+every Internet system must implement the CNSA suites.
 On December 5,
 [OpenAI and Anthropic said](https://openai.com/index/joint-statement-recent-advances-cryptography/)
 that their unreleased models had found weaknesses in some classical
@@ -46,11 +49,32 @@ not apply to DNSSEC signatures. The relevant risk is that an unexpected
 cryptanalytic advance leaves too little time to deploy a replacement before
 real-time forgeries become practical.
 
+### CNSA 1.0, CNSA 2.0 and Sigillum
+
+The NSA advisory contrasts CNSA 1.0 with CNSA 2.0. Neither ED25519 nor
+ML-DSA-44 appears in either suite. Sigillum is not an NSS product and does not
+claim CNSA compliance; ED25519 remains its interoperability-oriented default.
+
+| Sigillum choice | Relationship to the NSA suites |
+| --- | --- |
+| `ED25519` | Supported and still the default, but EdDSA is not approved in CNSA 1.0 or 2.0 and is among the algorithms the advisory tells NSS operators to inventory for replacement. |
+| `ECDSAP384SHA384` | The closest supported classical choice: CNSA 1.0 names ECDSA P-384 with SHA-384. This correspondence alone is not a product-level compliance claim. |
+| `RSASHA256` / `RSASHA512` | Sigillum mints 2048-bit RSA keys, below CNSA 1.0's 3072-bit minimum, and DNSSEC has no RSA/SHA-384 algorithm here. |
+| `MLDSA44` | It is in the FIPS 204 family, but CNSA 2.0 requires ML-DSA-87. ML-DSA-87 has no DNSSEC algorithm number, so Sigillum cannot offer it for DNSSEC. |
+
+For a DNSSEC experiment informed by those suites, an
+`ECDSAP384SHA384` primary pair plus an `MLDSA44` parallel pair is the closest
+combination Sigillum can deploy. It combines the CNSA 1.0 classical signature
+choice with the only ML-DSA parameter set currently registered for DNSSEC. It
+is not CNSA 2.0 compliant, and parallel DNSSEC signing is Sigillum's engineering
+recommendation rather than an NSA prescription. Ordinary DNSSEC still accepts
+either valid path.
+
 The practical response for this release is:
 
-1. Enable permanent ED25519-plus-ML-DSA-44 signing. This preserves the
-   classical path current resolvers use while putting real post-quantum keys
-   and signatures on every authoritative RRset.
+1. Enable permanent signing with the existing classical algorithm plus
+   ML-DSA-44. This preserves the path current resolvers use while putting real
+   post-quantum keys and signatures on every authoritative RRset.
 2. Verify TCP service, transfer and reload time, storage, monitoring and
    recovery on every authoritative server before publishing an algorithm 18
    DS. The enable command prints the earliest cache-safe DS publication time.
@@ -70,7 +94,8 @@ costs:
 - **Most resolvers do not validate it yet.** A validator that does not
   implement an algorithm treats a zone signed only with that algorithm as
   unsigned (RFC 4035 §5.2). Names still resolve, but the zone has given up the
-  protection ED25519 gives it at almost every validating resolver.
+  protection its existing classical algorithm gives it at current validating
+  resolvers.
 - **Every answer needs TCP.** A signature is 2420 bytes and a key 1312 bytes;
   ED25519's are 64 and 32. One signed answer no longer fits in the 1232-byte
   UDP response resolvers ask for, so each one is truncated and fetched again
@@ -254,8 +279,10 @@ pair depends on where it came from:
 Later phases cannot be cancelled, because the old DS may already be gone. Let
 such a rollover finish and reverse it with another `rollover algorithm`.
 
-`add`, `parallel enable` and `rollover algorithm` print a short notice when the
-algorithm is `MLDSA44`, repeating the three costs above.
+`add` and `rollover algorithm` print the delegated-trust warning when they use
+`MLDSA44`, including the consequence if it is the only algorithm. `parallel
+enable` prints a mode-specific notice instead: TCP is still required, but the
+primary trust path remains in place and the second DS is optional.
 
 ### Before you rely on it
 
@@ -264,9 +291,12 @@ algorithm is `MLDSA44`, repeating the three costs above.
    ML-DSA-44 keys the DNSKEY answer is about 5 KB; during a key rollover it
    is between 6 and 9 KB.
 2. **The parent.** Ask your registrar whether it accepts a DS record with
-   algorithm 18. The Dynadot integration sends the algorithm number as it is;
-   whether Dynadot accepts 18 has not been tested. A refused DS is reported in
-   status and never interrupts signing.
+   algorithm 18. Dynadot's REST v2 API requires textual enum values for DNSSEC
+   writes, but its documentation does not list an algorithm 18 value. The
+   integration tries `mldsa44`, an experimental spelling derived from the IANA
+   mnemonic rather than a documented Dynadot value. Whether Dynadot accepts it
+   has not been tested. Rejection records an optional parallel DS as withheld
+   and never interrupts signing or the primary trust path.
 3. **Resolvers.** Parallel signing preserves the classical path, but a normal
    validator accepts either valid algorithm. Decide whether monitoring both
    paths is sufficient or whether your validating policy must require the
@@ -289,11 +319,13 @@ successor of the Go DNS library read and write. `import --keys-dir` takes over
 ML-DSA-44 keys in this form. A file that holds the 2560-byte expanded private
 key instead of the seed cannot be used, and `import` says so.
 
-A signed zone is about twelve times the size of its ED25519 equivalent, and
-signing takes about four times as long: on a current laptop a zone of 5,000
-names signs in about five seconds and produces a 34 MB file. Each record is
-one line; a signature line is about 3,300 characters. NSD 4.15 and BIND 9.18
-load these files (`nsd-checkzone`, `named-checkzone`).
+In the ML-DSA-44-only benchmark, a signed zone is about twelve times the size
+of its ED25519-only equivalent, and signing takes about four times as long: on
+a current laptop a zone of 5,000 names signs in about five seconds and produces
+a 34 MB file. These figures do not describe permanent parallel mode, whose
+output carries both signature sets and should be measured for the actual zone.
+Each record is one line; an ML-DSA-44 signature line is about 3,300 characters.
+NSD 4.15 and BIND 9.18 load these files (`nsd-checkzone`, `named-checkzone`).
 
 Signing is hedged, as FIPS 204 recommends: signing the same data twice gives
 two different signatures.
@@ -386,14 +418,20 @@ failed. With ML-DSA-44 every signed answer is in that size range.
 
 - **TLS.** Outbound HTTPS — the registrar API, trust-anchor downloads, RDAP,
   heartbeats — uses Go's defaults, which since Go 1.24 include the hybrid
-  X25519MLKEM768 key exchange. Nothing here needs configuring.
-- **Digests and MACs.** DS digests are SHA-256 or SHA-384 and the registrar
-  request signature is HMAC-SHA256. Quantum computers do not threaten these at
-  their current sizes.
+  X25519MLKEM768 key exchange. That is useful hybrid protection, but it is not
+  CNSA 2.0's ML-KEM-1024, and X25519 is not one of that advisory's P-384/P-521
+  classical curves. The default therefore is not a CNSA 2.0 configuration.
+- **Digests and MACs.** DS records printed for manual entry use SHA-256.
+  Automated registrar DS sets use SHA-256 by default and can be configured as
+  SHA-384 with `[registrar] digest_type = 4`. CNSA 1.0/2.0 name SHA-384 or
+  SHA-512; choosing a SHA-384 DS does not cure the signature-algorithm gaps
+  above or turn Sigillum into a CNSA profile. Registrar requests are
+  authenticated with HMAC-SHA256.
 - **Root trust anchors.** The root zone is signed with RSA. The validator's
   pinned anchors change when the root's keys do.
-- **Release signatures.** Packages and checksums are signed with an RSA
-  OpenPGP key. That is a property of the release process, not of the programs.
+- **Release signatures.** Packages and checksums are signed with a 4096-bit RSA
+  OpenPGP key. Its modulus meets the CNSA 1.0 RSA size floor, but that is a
+  property of the release process, not a CNSA 2.0 claim about the programs.
 
 ## How this was checked
 

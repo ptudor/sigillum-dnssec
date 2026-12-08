@@ -53,7 +53,7 @@ prefix. Trust forwarded client addresses only from your actual proxy CIDRs.
 
 ## Algorithms and transport
 
-The validator verifies RSA/SHA-256, RSA/SHA-512, ECDSA P-256 and P-384, Ed25519,
+The validator verifies RSA/SHA-256, RSA/SHA-512, ECDSA P-256 and P-384, ED25519,
 the SHA-1 RSA algorithms (with a deprecation warning), and the post-quantum
 ML-DSA-44 (algorithm 18). A delegation whose DS RRset names only algorithms it
 does not implement is reported `insecure`, with a warning naming them, rather

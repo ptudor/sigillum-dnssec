@@ -21,7 +21,7 @@ import (
 //     of the BIND-format file.
 //
 // It is never the default. What choosing it means for a zone is spelled out
-// in AlgorithmAdvisory and docs/post-quantum.md.
+// in AlgorithmAdvisory, ParallelAlgorithmAdvisory and docs/post-quantum.md.
 
 // VerifyRRSIG verifies sig over rrset under key: through internal/mldsa44 for
 // ML-DSA-44 and through the DNS library for every other algorithm. Every
@@ -58,22 +58,44 @@ func verifyMLDSA44Correspondence(dnskey *dns.DNSKEY, privateKey []byte) error {
 	return nil
 }
 
-// AlgorithmAdvisory returns what an operator has to know before a zone is
-// signed with the named algorithm, or "" for an algorithm that needs no such
-// note. The CLI prints it when a zone is added with, or rolled to, the
-// algorithm.
+// AlgorithmAdvisory returns what an operator has to know before relying on the
+// named algorithm for a zone's delegated trust, or "" for an algorithm that
+// needs no such note. The CLI prints it when a zone is added with, or rolled
+// to, the algorithm.
 func AlgorithmAdvisory(algorithm string) string {
 	if algorithm != mldsa44.Mnemonic {
 		return ""
 	}
-	return fmt.Sprintf(`%s is DNSSEC algorithm %d (ML-DSA-44, post-quantum). Before relying on it:
-  - A validator that does not implement algorithm %d treats a zone signed only
-    with it as unsigned (RFC 4035 section 5.2): names still resolve there, but
-    without DNSSEC protection.
+	return fmt.Sprintf(`%s is DNSSEC algorithm %d (ML-DSA-44, post-quantum). Before relying on it for the zone's delegated trust:
+  - If it is the zone's only signing algorithm, a validator that does not
+    implement algorithm %d treats the zone as unsigned (RFC 4035 section 5.2):
+    names still resolve there, but without DNSSEC protection.
   - Signatures are %d bytes and keys %d bytes. A signed answer no longer fits
     in a 1232-byte UDP response, so every authoritative server of the zone must
     answer on TCP port 53.
-  - The parent zone has to accept a DS record with algorithm %d.
+  - A delegated trust path through it requires the parent to accept a DS
+    record with algorithm %d.
 See post-quantum.md in the documentation.`,
 		mldsa44.Mnemonic, mldsa44.Algorithm, mldsa44.Algorithm, mldsa44.SignatureSize, mldsa44.PublicKeySize, mldsa44.Algorithm)
+}
+
+// ParallelAlgorithmAdvisory returns the mode-specific note for adding the
+// named algorithm as a permanent second pair. Unlike AlgorithmAdvisory, it
+// must not imply that the second DS is required or that the zone becomes
+// unsigned for validators that do not implement the second algorithm.
+func ParallelAlgorithmAdvisory(algorithm string) string {
+	if algorithm != mldsa44.Mnemonic {
+		return ""
+	}
+	return fmt.Sprintf(`%s is DNSSEC algorithm %d (ML-DSA-44, post-quantum). In permanent parallel mode:
+  - The primary keys and parent trust path stay in place, so validators that do
+    not implement algorithm %d can continue through that primary path.
+  - Signatures are %d bytes and keys %d bytes. A dual-signed answer no longer
+    fits in a 1232-byte UDP response, so every authoritative server of the zone
+    must answer on TCP port 53.
+  - The algorithm %d DS is optional. Without it the public keys and signatures
+    can be exercised directly but there is no post-quantum chain from the
+    parent; publishing it requires a parent that accepts algorithm %d.
+See post-quantum.md in the documentation.`,
+		mldsa44.Mnemonic, mldsa44.Algorithm, mldsa44.Algorithm, mldsa44.SignatureSize, mldsa44.PublicKeySize, mldsa44.Algorithm, mldsa44.Algorithm)
 }

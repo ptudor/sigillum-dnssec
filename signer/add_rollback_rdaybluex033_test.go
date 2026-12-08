@@ -4,6 +4,7 @@ package main
 
 import (
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"syscall"
@@ -55,9 +56,14 @@ func TestRDAYBLUEX033_UnwindRemovesOnlyTransactionGenerations(t *testing.T) {
 	}
 	state.SetZone(domain, &statepkg.ZoneState{Path: "/zones/roll.db"})
 	unwindAdd(cfg, state, domain, signerpkg.KeyGeneration{ZSK: minted}, nil, false)
-	for _, ext := range []string{".key", ".private"} {
-		if _, err := os.Stat(live("zsk", ext)); !os.IsNotExist(err) {
-			t.Fatalf("the minted ZSK %s must be removed", ext)
+	for _, base := range []string{
+		filepath.Join(cfg.KeysDir(), domain+".zsk"),
+		filepath.Join(cfg.KeysDir(), domain+".zsk."+fmt.Sprint(minted.ID)),
+	} {
+		for _, ext := range []string{".key", ".private"} {
+			if _, err := os.Stat(base + ext); !os.IsNotExist(err) {
+				t.Fatalf("the minted ZSK %s%s must be removed", base, ext)
+			}
 		}
 	}
 	if _, err := os.Stat(live("ksk", ".key")); err != nil {
@@ -80,6 +86,24 @@ func TestRDAYBLUEX033_UnwindRemovesOnlyTransactionGenerations(t *testing.T) {
 	}
 	if !keyGen.LivePairHoldsKeyTag(domain, "zsk", replaced.ID) {
 		t.Fatal("the live ZSK must still be the replacement generation")
+	}
+}
+
+func TestRDAYBLUEX033_ConfigPreflightRequiresDirectoryWrite(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("directory permissions do not restrict root")
+	}
+	dir := t.TempDir()
+	path := filepath.Join(dir, "config.toml")
+	if err := os.WriteFile(path, []byte("output_dir = \"/tmp/signed\"\n"), 0o666); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(dir, 0o555); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(dir, 0o700) })
+	if err := preflightConfigAppend(path); err == nil {
+		t.Fatal("a writable file in a non-writable directory cannot be replaced atomically")
 	}
 }
 

@@ -990,8 +990,8 @@ func AlgorithmName(alg uint8) string {
 // signer can generate and sign with (R-062: the set must stay in lockstep
 // with generateDNSSECKey, signRRSIG and validateLoadedKey). RSA is here for
 // zones taken over from other signers and for registrars that accept nothing
-// else; ED25519 is the recommendation for anything new. MLDSA44 is the
-// post-quantum algorithm, for operators who choose it knowingly (mldsa.go).
+// else. ED25519 is the interoperability-oriented default. MLDSA44 is the
+// post-quantum option, for operators who choose it knowingly (mldsa.go).
 var SupportedAlgorithmNames = []string{"ED25519", "ECDSAP256SHA256", "ECDSAP384SHA384", "RSASHA256", "RSASHA512", mldsa44.Mnemonic}
 
 // AlgorithmFromName returns the algorithm number for one of

@@ -76,7 +76,7 @@ func TestMLDSA44_AddPrintsDSAndAdvisory(t *testing.T) {
 	if err != nil {
 		t.Fatalf("add: %v\n%s", err, out)
 	}
-	for _, want := range []string{"Algorithm: 18 (MLDSA44)", " 18 2 ", mldsaAdvisoryMarker, "unsigned", "TCP port 53", "DS record with algorithm 18"} {
+	for _, want := range []string{"Algorithm: 18 (MLDSA44)", " 18 2 ", mldsaAdvisoryMarker, "unsigned", "TCP port 53", "delegated trust path", "parent to accept a DS"} {
 		if !strings.Contains(out, want) {
 			t.Errorf("add output lacks %q:\n%s", want, out)
 		}
@@ -166,10 +166,17 @@ func TestMLDSA44_ParallelEnableCLI(t *testing.T) {
 		"Parallel algorithm: MLDSA44",
 		"Algorithm: 18 (MLDSA44)",
 		"Do not publish the parallel DS before",
+		"existing primary parent trust path is unchanged",
+		"The algorithm 18 DS is optional",
 		mldsaAdvisoryMarker,
 	} {
 		if !strings.Contains(out, want) {
 			t.Errorf("parallel-enable output lacks %q:\n%s", want, out)
+		}
+	}
+	for _, wrong := range []string{"without DNSSEC protection", "delegated trust path through it requires", "classical parent path"} {
+		if strings.Contains(out, wrong) {
+			t.Errorf("parallel-enable output contains single-algorithm warning %q:\n%s", wrong, out)
 		}
 	}
 	keys, sigs := signedAlgorithms(t, dir, "pq.example")
@@ -183,6 +190,34 @@ func TestMLDSA44_ParallelEnableCLI(t *testing.T) {
 	zs := st.GetZone("pq.example")
 	if zs == nil || !zs.HasParallelSigning() || zs.KSK.Algorithm != "ED25519" || zs.ParallelKSK.Algorithm != "MLDSA44" || zs.Rollover != nil {
 		t.Fatalf("permanent parallel state: %+v", zs)
+	}
+}
+
+func TestMLDSA44_ParallelEnableClassicalPairOnMLDSAPrimary(t *testing.T) {
+	_, zonePath := mldsaCLIFixture(t, "MLDSA44")
+	var err error
+	_ = captureStdout(t, func() { err = runAdd(nil, []string{"pq.example", zonePath}) })
+	if err != nil {
+		t.Fatalf("add: %v", err)
+	}
+
+	out := captureStdout(t, func() { err = runParallelEnable(nil, []string{"pq.example", "ED25519"}) })
+	if err != nil {
+		t.Fatalf("parallel enable: %v\n%s", err, out)
+	}
+	for _, want := range []string{
+		"Primary algorithm:  MLDSA44",
+		"Parallel algorithm: ED25519",
+		"existing primary parent trust path is unchanged",
+	} {
+		if !strings.Contains(out, want) {
+			t.Errorf("parallel-enable output lacks %q:\n%s", want, out)
+		}
+	}
+	for _, wrong := range []string{"classical parent path", mldsaAdvisoryMarker} {
+		if strings.Contains(out, wrong) {
+			t.Errorf("parallel-enable output contains inapplicable text %q:\n%s", wrong, out)
+		}
 	}
 }
 

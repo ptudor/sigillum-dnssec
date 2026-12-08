@@ -366,7 +366,7 @@ func TestDynadotAddDS_DocsShape(t *testing.T) {
 	}
 }
 
-func TestDynadotAddDS_MLDSAUsesIANAMnemonic(t *testing.T) {
+func TestDynadotAddDS_MLDSAUsesExperimentalIANAMnemonic(t *testing.T) {
 	var got string
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		body, _ := io.ReadAll(r.Body)
