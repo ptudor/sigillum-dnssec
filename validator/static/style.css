@@ -886,6 +886,7 @@ body {
     }
 
     .input-row input[type="text"] {
+        flex: 1 0 100%;
         width: 100%;
     }
 

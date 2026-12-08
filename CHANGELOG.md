@@ -23,6 +23,8 @@ today and how to use it.
 - Validator: algorithm numbers are shown with their IANA mnemonics, including
   17 (`SM2SM3`), 19 (`MTLMLDSA44`) and 23 (`ECC-GOST12`), which remain
   unsupported and make a zone that offers nothing else insecure, as before.
+- Validator UI: at mobile widths the domain field occupies its own row instead
+  of collapsing beside the record type, validation mode and submit button.
 - Both programs advertise a 1232-byte EDNS UDP payload size in DNSSEC queries
   instead of 4096. A larger answer is truncated and fetched over TCP, as
   current resolvers do, rather than arriving as IP fragments. Servers that do
