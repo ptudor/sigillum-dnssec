@@ -112,13 +112,36 @@ func BuildDSSet(cfg *config.Config, state *statepkg.State, domain string) ([]*dn
 	keyGen := signerpkg.NewKeyGenerator(cfg)
 
 	var out []*dns.DS
+	seen := make(map[string]bool)
+	appendDS := func(key *dns.DNSKEY) {
+		ds := key.ToDS(digestType)
+		id := dsKey(ds)
+		if !seen[id] {
+			seen[id] = true
+			out = append(out, ds)
+		}
+	}
 	// Active KSK (always present). Key filenames use the primary "ksk" slot.
 	// Only the public halves are needed to compute DS records.
 	ksk, err := keyGen.LoadPublicKey(domain, "ksk")
 	if err != nil {
 		return nil, fmt.Errorf("loading active KSK: %w", err)
 	}
-	out = append(out, ksk.ToDS(digestType))
+	if ksk.KeyTag() != zoneState.KSK.ID {
+		return nil, fmt.Errorf("active KSK file has key tag %d but state names %d", ksk.KeyTag(), zoneState.KSK.ID)
+	}
+	appendDS(ksk)
+
+	// A permanent parallel KSK is an independent trust path, not rollover
+	// debris. Its DS therefore remains in every desired steady-state set.
+	parallelBeingRemoved := zoneState.Rollover != nil && zoneState.Rollover.Type == "parallel"
+	if zoneState.ParallelKSK != nil && !parallelBeingRemoved {
+		parallelKSK, err := keyGen.LoadPublicKeyByID(domain, "ksk", zoneState.ParallelKSK.ID)
+		if err != nil {
+			return nil, fmt.Errorf("loading permanent parallel KSK %d: %w", zoneState.ParallelKSK.ID, err)
+		}
+		appendDS(parallelKSK)
+	}
 
 	// While the rollover phase still requires it, include the old KSK's DS as
 	// well — both DS records must be present at the parent so resolvers
@@ -137,7 +160,7 @@ func BuildDSSet(cfg *config.Config, state *statepkg.State, domain string) ([]*dn
 			return nil, fmt.Errorf("zone %s: cannot load backed-up old KSK (id %d) during %s rollover; refusing to build a DS set that would drop the old DS at the parent: %w",
 				domain, zoneState.Rollover.OldKeyID, zoneState.Rollover.Type, err)
 		}
-		out = append(out, oldKSK.ToDS(digestType))
+		appendDS(oldKSK)
 	}
 
 	return out, nil

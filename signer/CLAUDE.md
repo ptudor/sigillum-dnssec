@@ -84,9 +84,10 @@ Design constraints:
 - Registrar integration is **opt-in per zone** — a zone with no
   `registrar = "..."` line behaves exactly as before (copy-paste DS yourself).
 - The signer never deletes old DS records unprompted. Removal happens only
-  inside a KSK or algorithm rollover the operator explicitly started, and
-  only after the DNSKEY RRset carrying the new key has propagated to every
-  authoritative server and out of resolver caches (RFC 6781 §4.1.2).
+  inside a KSK or algorithm rollover, or a permanent-pair disable, that the
+  operator explicitly started. Rollover removal waits for the new keys to
+  propagate; permanent-pair removal keeps both pairs active until the old DS
+  is absent and its parent TTL has elapsed.
 - Failures to reach the registrar are logged and surfaced in status output,
   but never cause signing itself to fail. The zone keeps serving the old
   signed output.
@@ -670,7 +671,8 @@ go test ./...
 
 Implemented since the original scope note, and therefore no longer "future":
 algorithm rollover (`rollover algorithm`, conservative RFC 6781 §4.1.4
-sequence), the Prometheus/expvar metrics endpoint, registrar DS automation.
+sequence), permanent multi-algorithm signing (`parallel enable/disable`), the
+Prometheus/expvar metrics endpoint, registrar DS automation.
 Still out of scope:
 
 - CDS/CDNSKEY automatic DS publishing

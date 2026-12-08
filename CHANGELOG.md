@@ -13,6 +13,14 @@ today and how to use it.
   32-byte seed in the usual BIND-format file. `add` and `rollover algorithm`
   print what the algorithm asks of the zone's nameservers, parent and
   resolvers.
+- Signer: `parallel enable <zone> MLDSA44` adds a permanent second KSK/ZSK
+  pair without replacing the classical pair. Every authoritative RRset is
+  signed by both algorithms; a missing key fails the signing pass closed.
+  Desired registrar DS sets retain both KSKs, both ZSKs roll independently,
+  and `rollover start --key-set parallel` rolls the second KSK. `parallel
+  disable` removes its DS, waits out the observed parent DS TTL while both
+  pairs keep signing, then retires the keys after the single-signed generation
+  is confirmed served.
 - Validator: algorithm 18 is verified from the DS record to the answer. For a
   zone whose DS RRset names it, the result carries a `post_quantum` object (on
   the zone and on `record_validation`) saying whether the zone and the answer
@@ -37,10 +45,11 @@ today and how to use it.
   gains an `mldsa-interop` job in which dnspython verifies zones the signer
   produced and the signer takes over keys and zones dnspython produced.
 - Post-quantum guidance reflects the December 2026 call to accelerate
-  migration: deploy a dedicated public ML-DSA-44 test zone now, keep primary
-  names on a widely validated classical algorithm in this release, and move
-  them to permanent classical-plus-post-quantum signing when that mode is
-  available.
+  migration: deploy permanent classical-plus-ML-DSA-44 signing where its TCP
+  and operational costs are acceptable, prove the full chain first through a
+  delegated test child, and monitor both algorithm paths. Ordinary DNSSEC
+  validators accept either valid path, so dual signatures preserve
+  compatibility but do not by themselves enforce downgrade resistance.
 
 - Signer: a letter written as a decimal escape in a domain name inside a
   record's data (`\077ail.example.com.` as an MX target, for example) was

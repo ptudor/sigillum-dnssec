@@ -19,7 +19,8 @@ signing BIND-style zone files and managing their keys.
 - **Automatic ZSK rollover** — pre-publish method, no human intervention
 - **Semi-automatic KSK rollover** — generates keys, tells you what DS to publish
 - **ED25519 by default** — smaller signatures, faster validation (ECDSA P-256/P-384 also supported)
-- **Post-quantum, opt-in** — ML-DSA-44 (algorithm 18); see [Post-quantum DNSSEC](../docs/post-quantum.md)
+- **Post-quantum, opt-in** — permanent classical-plus-ML-DSA-44 signing or an
+  ML-DSA-44-only test zone; see [Post-quantum DNSSEC](../docs/post-quantum.md)
 - **NSEC or NSEC3** — configurable denial of existence
 - **Web dashboard** — see status, copy DS records for registrars
 - **JSON status output** — for scripting and monitoring
@@ -381,6 +382,42 @@ authoritative server for the published serial. Cache lifetimes of earlier,
 longer-TTL generations are remembered, so lowering a TTL just before a
 rollover never shortens the wait.
 
+### Permanent Parallel Signing
+
+Keep a classical pair and a second algorithm pair active as a steady state:
+
+```bash
+# Add ML-DSA-44 without replacing the current algorithm
+sigillum-signer parallel enable example.com MLDSA44 --config config.toml
+
+# Roll the second KSK when status says it is due
+sigillum-signer rollover start example.com --key-set parallel --config config.toml
+
+# Safely remove the second pair later
+sigillum-signer parallel disable example.com --config config.toml
+```
+
+`parallel enable` stages and verifies both new keys before recording them,
+then signs every authoritative RRset with both algorithms. Either missing
+private key fails closed and keeps the last complete zone. The command prints
+the new DS and the earliest cache-safe time to publish it; it never publishes
+that DS immediately. ZSK rollover remains automatic for both pairs, one
+transition at a time. The `ds`, `dnskey`, status and dashboard outputs include
+both permanent pairs, and registrar reconciliation retains both DS records.
+
+`parallel disable` first observes and remembers the live parent DS TTL, then
+makes the desired parent set primary-only. With registrar automation it sends
+that update; otherwise it waits for the operator to remove every DS for the
+parallel algorithm. Both algorithms keep signing until every parent server
+reports the DS absent and one parent DS TTL elapses. Only then are the parallel
+keys removed, and the transition completes after the single-signed generation
+is confirmed served. `--force` skips the parent check and is dangerous.
+
+Dual signatures preserve compatibility, but ordinary DNSSEC validation accepts
+either valid path. A validator policy must require the post-quantum path when
+algorithm 18 is advertised if downgrade resistance is the goal. See the
+post-quantum guide for the security and TCP-size consequences.
+
 ### Algorithm Rollover
 
 To change algorithms (e.g., ECDSA to ED25519, or ED25519 to the post-quantum
@@ -548,11 +585,11 @@ Access at `http://127.0.0.1:8053` (or your configured address). For public acces
 | ECDSA P-384 | `ECDSAP384SHA384` | Higher security margin |
 | RSA/SHA-256 | `RSASHA256` | For zones taken over from other signers, or registrars that accept nothing else; new keys are 2048-bit |
 | RSA/SHA-512 | `RSASHA512` | As RSASHA256 |
-| ML-DSA-44 | `MLDSA44` | Post-quantum (algorithm 18). Opt-in: most resolvers treat a zone signed only with it as unsigned, and every signed answer needs TCP |
+| ML-DSA-44 | `MLDSA44` | Post-quantum (algorithm 18). Opt-in; use permanent parallel signing for production. Every answer carrying its signature needs TCP |
 
 ED25519 (algorithm 15) has excellent resolver support but some registrars may not accept it. Check your registrar before choosing. RSASHA1 and RSASHA1-NSEC3-SHA1 keys can be read (`import` lists them) but are never signed with: validating resolvers no longer treat SHA-1 signatures as secure.
 
-ML-DSA-44 signatures are 2420 bytes and keys 1312 bytes. Read [Post-quantum DNSSEC](../docs/post-quantum.md) before choosing it: it explains what to check on your nameservers and at your registrar first, and how to roll a zone to it and back.
+ML-DSA-44 signatures are 2420 bytes and keys 1312 bytes. Read [Post-quantum DNSSEC](../docs/post-quantum.md) before choosing it: it explains parallel signing, downgrade policy, what to check on your nameservers and at your registrar, and how to run a complete public test path.
 
 ## File Locations
 

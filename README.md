@@ -44,8 +44,9 @@ the same name for its executable, Linux package, service, and service account.
   signers. Choose NSEC or NSEC3. ZSK rotation is automatic; KSK and algorithm
   rollovers expose the operator steps and parent-DS checks.
 - **Post-quantum when you choose it.** ML-DSA-44 (DNSSEC algorithm 18) is an
-  opt-in signing algorithm, and the validator verifies it and reports how
-  resolvers with and without it see a zone. Read
+  opt-in signing algorithm. The signer can keep it beside a classical pair
+  permanently, with complete signatures and independent rollover; the
+  validator verifies it and reports how each algorithm path behaves. Read
   [Post-quantum DNSSEC](docs/post-quantum.md) before using it.
 - **Migration without a DS change.** `import --keys-dir` reads the key directory
   of the previous signer and anchors the takeover at the KSK named by the

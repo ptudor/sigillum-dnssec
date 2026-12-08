@@ -50,6 +50,11 @@ func TestRA6X036_InvalidDocumentsAreRejectedAndLeftUnchanged(t *testing.T) {
 		"zsk prepublish wrong live":        `{"zones": {"example.com": {"path": "/z", "zsk": {"id": 333, "algorithm": "ED25519"}, "rollover": {"type": "zsk", "state": "pre_publish", "old_key_id": 222, "new_key_id": 333}}}}`,
 		"zsk signing wrong live":           `{"zones": {"example.com": {"path": "/z", "zsk": {"id": 222, "algorithm": "ED25519"}, "rollover": {"type": "zsk", "state": "signing", "old_key_id": 222, "new_key_id": 333}}}}`,
 		"algorithm rollover missing algos": `{"zones": {"example.com": {"path": "/z", "ksk": {"id": 2, "algorithm": "ED25519"}, "zsk": {"id": 4, "algorithm": "ED25519"}, "rollover": {"type": "algorithm", "state": "algo_ds_add_wait", "old_key_id": 1, "new_key_id": 2, "old_zsk_id": 3, "new_zsk_id": 4}}}}`,
+		"parallel half pair":               `{"zones": {"example.com": {"path": "/z", "ksk": {"id": 1, "algorithm": "ED25519"}, "zsk": {"id": 2, "algorithm": "ED25519"}, "parallel_ksk": {"id": 3, "algorithm": "MLDSA44"}}}}`,
+		"parallel mismatched algorithms":   `{"zones": {"example.com": {"path": "/z", "ksk": {"id": 1, "algorithm": "ED25519"}, "zsk": {"id": 2, "algorithm": "ED25519"}, "parallel_ksk": {"id": 3, "algorithm": "MLDSA44"}, "parallel_zsk": {"id": 4, "algorithm": "ECDSAP256SHA256"}}}}`,
+		"parallel duplicates primary":      `{"zones": {"example.com": {"path": "/z", "ksk": {"id": 1, "algorithm": "ED25519"}, "zsk": {"id": 2, "algorithm": "ED25519"}, "parallel_ksk": {"id": 3, "algorithm": "ED25519"}, "parallel_zsk": {"id": 4, "algorithm": "ED25519"}}}}`,
+		"parallel rollover wrong key set":  `{"zones": {"example.com": {"path": "/z", "ksk": {"id": 1, "algorithm": "ED25519"}, "zsk": {"id": 2, "algorithm": "ED25519"}, "parallel_ksk": {"id": 3, "algorithm": "MLDSA44"}, "parallel_zsk": {"id": 4, "algorithm": "MLDSA44"}, "rollover": {"type": "parallel", "key_set": "primary", "state": "parallel_ds_removal_wait", "old_key_id": 3, "old_zsk_id": 4, "old_algorithm": "MLDSA44"}}}}`,
+		"parallel KSK rollover wrong live": `{"zones": {"example.com": {"path": "/z", "ksk": {"id": 1, "algorithm": "ED25519"}, "zsk": {"id": 2, "algorithm": "ED25519"}, "parallel_ksk": {"id": 3, "algorithm": "MLDSA44"}, "parallel_zsk": {"id": 4, "algorithm": "MLDSA44"}, "rollover": {"type": "ksk", "key_set": "parallel", "state": "ds_add_wait", "old_key_id": 3, "new_key_id": 5}}}}`,
 	}
 	for name, doc := range cases {
 		t.Run(name, func(t *testing.T) {
@@ -69,11 +74,16 @@ func TestRA6X036_InvalidDocumentsAreRejectedAndLeftUnchanged(t *testing.T) {
 
 func TestRA6X036_ValidRolloverShapesLoad(t *testing.T) {
 	cases := map[string]string{
-		"ksk ds_add_wait":     `{"zones": {"example.com": {"path": "/z", "ksk": {"id": 2, "algorithm": "ED25519"}, "rollover": {"type": "ksk", "state": "ds_add_wait", "old_key_id": 1, "new_key_id": 2}}}}`,
-		"zsk pre_publish":     `{"zones": {"example.com": {"path": "/z", "zsk": {"id": 222, "algorithm": "ED25519"}, "rollover": {"type": "zsk", "state": "pre_publish", "old_key_id": 222, "new_key_id": 333}}}}`,
-		"zsk signing":         `{"zones": {"example.com": {"path": "/z", "zsk": {"id": 333, "algorithm": "ED25519"}, "rollover": {"type": "zsk", "state": "signing", "old_key_id": 222, "new_key_id": 333}}}}`,
-		"algorithm":           `{"zones": {"example.com": {"path": "/z", "ksk": {"id": 2, "algorithm": "ECDSAP256SHA256"}, "zsk": {"id": 4, "algorithm": "ECDSAP256SHA256"}, "rollover": {"type": "algorithm", "state": "algo_ds_add_wait", "old_key_id": 1, "new_key_id": 2, "old_zsk_id": 3, "new_zsk_id": 4, "old_algorithm": "ED25519", "new_algorithm": "ECDSAP256SHA256"}}}}`,
-		"keyless placeholder": `{"zones": {"example.com": {"path": "/z", "errors": ["init failed"]}}}`,
+		"ksk ds_add_wait":         `{"zones": {"example.com": {"path": "/z", "ksk": {"id": 2, "algorithm": "ED25519"}, "rollover": {"type": "ksk", "state": "ds_add_wait", "old_key_id": 1, "new_key_id": 2}}}}`,
+		"zsk pre_publish":         `{"zones": {"example.com": {"path": "/z", "zsk": {"id": 222, "algorithm": "ED25519"}, "rollover": {"type": "zsk", "state": "pre_publish", "old_key_id": 222, "new_key_id": 333}}}}`,
+		"zsk signing":             `{"zones": {"example.com": {"path": "/z", "zsk": {"id": 333, "algorithm": "ED25519"}, "rollover": {"type": "zsk", "state": "signing", "old_key_id": 222, "new_key_id": 333}}}}`,
+		"algorithm":               `{"zones": {"example.com": {"path": "/z", "ksk": {"id": 2, "algorithm": "ECDSAP256SHA256"}, "zsk": {"id": 4, "algorithm": "ECDSAP256SHA256"}, "rollover": {"type": "algorithm", "state": "algo_ds_add_wait", "old_key_id": 1, "new_key_id": 2, "old_zsk_id": 3, "new_zsk_id": 4, "old_algorithm": "ED25519", "new_algorithm": "ECDSAP256SHA256"}}}}`,
+		"parallel steady state":   `{"zones": {"example.com": {"path": "/z", "ksk": {"id": 1, "algorithm": "ED25519"}, "zsk": {"id": 2, "algorithm": "ED25519"}, "parallel_ksk": {"id": 3, "algorithm": "MLDSA44"}, "parallel_zsk": {"id": 4, "algorithm": "MLDSA44"}}}}`,
+		"parallel KSK rollover":   `{"zones": {"example.com": {"path": "/z", "ksk": {"id": 1, "algorithm": "ED25519"}, "zsk": {"id": 2, "algorithm": "ED25519"}, "parallel_ksk": {"id": 5, "algorithm": "MLDSA44"}, "parallel_zsk": {"id": 4, "algorithm": "MLDSA44"}, "rollover": {"type": "ksk", "key_set": "parallel", "state": "ds_add_wait", "old_key_id": 3, "new_key_id": 5}}}}`,
+		"parallel ZSK prepublish": `{"zones": {"example.com": {"path": "/z", "ksk": {"id": 1, "algorithm": "ED25519"}, "zsk": {"id": 2, "algorithm": "ED25519"}, "parallel_ksk": {"id": 3, "algorithm": "MLDSA44"}, "parallel_zsk": {"id": 4, "algorithm": "MLDSA44"}, "rollover": {"type": "zsk", "key_set": "parallel", "state": "pre_publish", "old_key_id": 4, "new_key_id": 6}}}}`,
+		"parallel removal wait":   `{"zones": {"example.com": {"path": "/z", "ksk": {"id": 1, "algorithm": "ED25519"}, "zsk": {"id": 2, "algorithm": "ED25519"}, "parallel_ksk": {"id": 3, "algorithm": "MLDSA44"}, "parallel_zsk": {"id": 4, "algorithm": "MLDSA44"}, "rollover": {"type": "parallel", "key_set": "parallel", "state": "parallel_ds_removal_wait", "old_key_id": 3, "old_zsk_id": 4, "old_algorithm": "MLDSA44"}}}}`,
+		"parallel retiring":       `{"zones": {"example.com": {"path": "/z", "ksk": {"id": 1, "algorithm": "ED25519"}, "zsk": {"id": 2, "algorithm": "ED25519"}, "rollover": {"type": "parallel", "key_set": "parallel", "state": "parallel_retiring", "old_key_id": 3, "old_zsk_id": 4, "old_algorithm": "MLDSA44"}}}}`,
+		"keyless placeholder":     `{"zones": {"example.com": {"path": "/z", "errors": ["init failed"]}}}`,
 	}
 	for name, doc := range cases {
 		t.Run(name, func(t *testing.T) {

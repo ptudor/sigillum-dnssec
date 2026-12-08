@@ -412,6 +412,10 @@ func autoPublishDS(cfg *config.Config, state *statepkg.State, domain, op string,
 		replace = !registrar.IncludesOldDS(rollover)
 	case signerpkg.OpRolloverOldDSRemoval:
 		replace = true
+	case signerpkg.OpParallelDSRemoval:
+		// The desired set excludes the permanent parallel KSK while its keys
+		// continue signing through the parent-DS TTL retirement wait.
+		replace = true
 	default:
 		err := fmt.Errorf("unknown auto-publish op %q", op)
 		if interactive {

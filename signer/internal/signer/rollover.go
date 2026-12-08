@@ -66,6 +66,11 @@ const OpRolloverOldDSRemoval = "rollover_old_ds_removal"
 // have propagated (RFC 6781 §4.1.4, RM51X-001).
 const OpRolloverNewDSAdd = "rollover_new_ds_add"
 
+// OpParallelDSRemoval installs the primary-only DS set while both permanent
+// key pairs still sign. The parallel keys are retired only after the parent
+// confirms this removal and its DS TTL elapses.
+const OpParallelDSRemoval = "parallel_ds_removal"
+
 // RolloverManager handles key rollover operations
 type RolloverManager struct {
 	cfg   *config.Config
@@ -81,7 +86,8 @@ type RolloverManager struct {
 	failpoint func(step string) error
 }
 
-// SetParentDSProbe installs the parent-DS probe used by CheckAlgorithmRollover.
+// SetParentDSProbe installs the all-parent DS probe used by algorithm rollover
+// and permanent parallel-signing removal.
 func (rm *RolloverManager) SetParentDSProbe(p ParentDSProbe) { rm.probe = p }
 
 // SetDSPublisher installs the registrar DS automation used at automatic
@@ -103,6 +109,275 @@ func NewRolloverManager(cfg *config.Config, state *statepkg.State) *RolloverMana
 	}
 }
 
+// EnableParallelSigning adds a permanent second algorithm pair without
+// replacing the primary pair. Both generations are staged and verified before
+// the single state update makes either visible to signing. The parallel keys
+// remain in their tag-named slots; only the primary pair uses the legacy live
+// slots. A failed subsequent sign therefore leaves the previous signed zone in
+// place while the recorded transition is retried on the next signing pass.
+func (rm *RolloverManager) EnableParallelSigning(domain, algorithm string) error {
+	zoneState := rm.state.GetZone(domain)
+	if zoneState == nil {
+		return fmt.Errorf("zone %s not found", domain)
+	}
+	if zoneState.KSK == nil || zoneState.ZSK == nil {
+		return fmt.Errorf("zone %s has no usable primary KSK/ZSK pair", domain)
+	}
+	if zoneState.KSK.Algorithm != zoneState.ZSK.Algorithm {
+		return fmt.Errorf("zone %s has mismatched primary algorithms (%s KSK, %s ZSK); repair that state before enabling parallel signing", domain, zoneState.KSK.Algorithm, zoneState.ZSK.Algorithm)
+	}
+	if zoneState.HasParallelSigning() || zoneState.ParallelKSK != nil || zoneState.ParallelZSK != nil {
+		return fmt.Errorf("zone %s already has permanent parallel signing configured", domain)
+	}
+	if zoneState.Rollover != nil {
+		return fmt.Errorf("rollover already in progress")
+	}
+	if algorithm == zoneState.KSK.Algorithm {
+		return fmt.Errorf("parallel algorithm %s is already the primary algorithm", algorithm)
+	}
+	if _, err := AlgorithmFromName(algorithm); err != nil {
+		return err
+	}
+
+	keyGen := rm.keyGen()
+	parallelKSK, err := keyGen.StageKSK(domain, algorithm)
+	if err != nil {
+		return fmt.Errorf("generating parallel KSK: %w", err)
+	}
+	parallelZSK, err := keyGen.StageZSK(domain, algorithm)
+	if err != nil {
+		return fmt.Errorf("generating parallel ZSK (primary keys remain active; staged KSK %d left at %s): %w",
+			parallelKSK.ID, keyGen.taggedBase(domain, "ksk", parallelKSK.ID), err)
+	}
+
+	oldForceResign := zoneState.ForceResign
+	rm.state.Mutate(func() {
+		zoneState.ParallelKSK = parallelKSK
+		zoneState.ParallelZSK = parallelZSK
+		zoneState.ForceResign = true
+	})
+	if err := rm.state.Save(); err != nil {
+		if !fsutil.IsCommitted(err) {
+			rm.state.Mutate(func() {
+				zoneState.ParallelKSK = nil
+				zoneState.ParallelZSK = nil
+				zoneState.ForceResign = oldForceResign
+			})
+			return fmt.Errorf("saving permanent parallel-signing state (primary keys and live slots are unchanged; staged keys left at %s and %s): %w",
+				keyGen.taggedBase(domain, "ksk", parallelKSK.ID), keyGen.taggedBase(domain, "zsk", parallelZSK.ID), err)
+		}
+		slog.Warn("[ROLLOVER] parallel-signing state saved but its durability across power loss is uncertain", "domain", domain, "error", err)
+	}
+	metrics.RecordRolloverOperation(domain, "parallel", "enable")
+	return nil
+}
+
+// BeginParallelDisable marks the parallel DS for removal while retaining both
+// key pairs. Registrar automation and the parent probe advance this phase; a
+// manual operator removes the parallel DS and the daemon observes it.
+func (rm *RolloverManager) BeginParallelDisable(domain string) error {
+	zoneState := rm.state.GetZone(domain)
+	if zoneState == nil {
+		return fmt.Errorf("zone %s not found", domain)
+	}
+	if !zoneState.HasParallelSigning() {
+		return fmt.Errorf("zone %s does not have permanent parallel signing enabled", domain)
+	}
+	if zoneState.Rollover != nil {
+		return fmt.Errorf("rollover already in progress")
+	}
+	parallelKSK, parallelZSK := zoneState.ParallelKSK, zoneState.ParallelZSK
+	rm.state.Mutate(func() {
+		zoneState.Rollover = &statepkg.RolloverState{
+			Type:         "parallel",
+			KeySet:       statepkg.KeySetParallel,
+			State:        statepkg.ParallelRolloverStateDSRemoval,
+			OldKeyID:     parallelKSK.ID,
+			OldZSKID:     parallelZSK.ID,
+			OldAlgorithm: parallelKSK.Algorithm,
+			Started:      time.Now().UTC(),
+			Action:       fmt.Sprintf("Do not remove the %s DS yet: the signer must first observe and remember its live parent TTL", parallelKSK.Algorithm),
+		}
+	})
+	metrics.RecordRolloverOperation(domain, "parallel", "disable-start")
+	return rm.state.Save()
+}
+
+// StartParallelDisable begins safe removal of the permanent second pair after
+// its DS has been observed absent at every parent server. The zone continues
+// signing with both algorithms for a full parent DS TTL so no validator can
+// retain the removed DS after the parallel keys disappear.
+func (rm *RolloverManager) StartParallelDisable(domain string, dsAbsentAt time.Time, parentDSTTL uint32) error {
+	zoneState := rm.state.GetZone(domain)
+	if zoneState == nil {
+		return fmt.Errorf("zone %s not found", domain)
+	}
+	if !zoneState.HasParallelSigning() {
+		return fmt.Errorf("zone %s does not have permanent parallel signing enabled", domain)
+	}
+	if zoneState.Rollover != nil {
+		return fmt.Errorf("rollover already in progress")
+	}
+	if parentDSTTL == 0 {
+		parentDSTTL = rm.cfg.ParentDSTTLFallbackSeconds()
+	}
+	if dsAbsentAt.IsZero() {
+		dsAbsentAt = time.Now().UTC()
+	}
+	parallelKSK, parallelZSK := zoneState.ParallelKSK, zoneState.ParallelZSK
+	retireAfter := dsAbsentAt.Add(time.Duration(parentDSTTL) * time.Second)
+	rm.state.Mutate(func() {
+		zoneState.Rollover = &statepkg.RolloverState{
+			Type:         "parallel",
+			KeySet:       statepkg.KeySetParallel,
+			State:        statepkg.ParallelRolloverStateDSGoneWait,
+			OldKeyID:     parallelKSK.ID,
+			OldZSKID:     parallelZSK.ID,
+			OldAlgorithm: parallelKSK.Algorithm,
+			Started:      time.Now().UTC(),
+			DSObservedAt: dsAbsentAt.UTC(),
+			ParentDSTTL:  parentDSTTL,
+			Action:       fmt.Sprintf("Automatic: parallel DS is absent; both algorithms keep signing until %s (parent DS TTL), then the parallel keys are retired", retireAfter.Format(time.RFC3339)),
+		}
+	})
+	metrics.RecordRolloverOperation(domain, "parallel", "disable-start")
+	return rm.state.Save()
+}
+
+// CheckParallelRollover advances safe removal of a permanent parallel pair.
+func (rm *RolloverManager) CheckParallelRollover(domain string) error {
+	zoneState := rm.state.GetZone(domain)
+	if zoneState == nil || zoneState.Rollover == nil || zoneState.Rollover.Type != "parallel" {
+		return nil
+	}
+	r := zoneState.Rollover
+	now := time.Now().UTC()
+	switch r.State {
+	case statepkg.ParallelRolloverStateDSRemoval:
+		// Observe the still-published DS TTL before asking the registrar to
+		// remove it. A fast update can make the RRset disappear before the next
+		// probe; retaining this maximum prevents a shorter configured fallback
+		// from retiring the keys while an older DS is still cached.
+		var observation ParentDSObservation
+		var probeErr error
+		var parallelAlgorithm uint8
+		if rm.probe != nil {
+			parallelKSK, err := rm.keyGen().LoadPublicKeyByID(domain, "ksk", r.OldKeyID)
+			if err != nil {
+				probeErr = fmt.Errorf("loading parallel KSK %d to probe its DS: %w", r.OldKeyID, err)
+			} else {
+				parallelAlgorithm = parallelKSK.Algorithm
+				observation, probeErr = rm.probe.ProbeParentDS(domain, []*dns.DNSKEY{parallelKSK})
+			}
+			if probeErr == nil && observation.TTL > r.ParentDSTTL {
+				rm.state.Mutate(func() { r.ParentDSTTL = observation.TTL })
+				if err := rm.state.Save(); err != nil {
+					return err
+				}
+			}
+			// Do not ask the registrar to remove the DS until the live parent
+			// RRset has been observed successfully. Otherwise a transient probe
+			// failure followed by a fast registrar update could leave us with
+			// only a shorter configured fallback instead of the TTL resolvers
+			// actually cached.
+			if probeErr != nil {
+				reason := fmt.Sprintf("the parent DS probe failed (%v); DS removal is deferred and retried every cycle", probeErr)
+				action := fmt.Sprintf("Do not remove the %s DS yet: the live parent DS TTL could not be observed (%v); the probe is retried every cycle", r.OldAlgorithm, probeErr)
+				actionChanged := r.Action != action
+				if actionChanged {
+					rm.state.Mutate(func() { r.Action = action })
+				}
+				if err := rm.noteBlockedPhase(zoneState, reason); err != nil {
+					return err
+				}
+				if actionChanged {
+					return rm.state.Save()
+				}
+				return nil
+			}
+			if err := rm.clearBlockedPhase(zoneState); err != nil {
+				return err
+			}
+			if r.DSRemovalPushedAt.IsZero() {
+				action := fmt.Sprintf("Remove every %s DS record for the parallel path at the parent; both algorithms keep signing until its absence is observed and one parent DS TTL elapses", r.OldAlgorithm)
+				if r.Action != action {
+					rm.state.Mutate(func() { r.Action = action })
+					if err := rm.state.Save(); err != nil {
+						return err
+					}
+				}
+			}
+		}
+		// A publisher without an authoritative probe cannot establish the TTL
+		// safety floor or observe completion. Leave the parent untouched.
+		if rm.probe == nil {
+			return nil
+		}
+		if rm.publisher != nil && r.DSRemovalPushedAt.IsZero() {
+			published, err := rm.publisher.PublishDS(domain, OpParallelDSRemoval)
+			if err != nil {
+				slog.Warn("[ROLLOVER] parallel DS removal failed; retrying next cycle", "domain", domain, "error", err)
+				return nil
+			}
+			if published {
+				rm.state.Mutate(func() {
+					r.DSRemovalPushedAt = now
+					r.Action = "Automatic: registrar asked to hold only the primary DS; waiting until the parallel DS is absent from every parent server"
+				})
+				if err := rm.state.Save(); err != nil {
+					return err
+				}
+			}
+		}
+		parallelAlgorithmPresent := false
+		for _, ds := range observation.DSRecords {
+			if ds.Algorithm == parallelAlgorithm {
+				parallelAlgorithmPresent = true
+				break
+			}
+		}
+		if !observation.AbsentOnAll[r.OldKeyID] || parallelAlgorithmPresent {
+			return nil
+		}
+		ttl := maxUint32(observation.TTL, r.ParentDSTTL)
+		if ttl == 0 {
+			ttl = rm.cfg.ParentDSTTLFallbackSeconds()
+		}
+		retireAfter := now.Add(time.Duration(ttl) * time.Second)
+		rm.state.Mutate(func() {
+			r.State = statepkg.ParallelRolloverStateDSGoneWait
+			r.DSObservedAt = now
+			r.ParentDSTTL = ttl
+			r.Action = fmt.Sprintf("Automatic: parallel DS is absent; both algorithms keep signing until %s (parent DS TTL), then the parallel keys are retired", retireAfter.Format(time.RFC3339))
+		})
+		return rm.state.Save()
+	case statepkg.ParallelRolloverStateDSGoneWait:
+		if now.Before(r.DSObservedAt.Add(effectiveParentDSTTL(r.ParentDSTTL))) {
+			return nil
+		}
+		rm.state.Mutate(func() {
+			zoneState.ParallelKSK = nil
+			zoneState.ParallelZSK = nil
+			r.State = statepkg.ParallelRolloverStateRetiring
+			r.PhaseStarted = now
+			r.Action = "Automatic: parallel keys removed from the zone; removal completes once that single-algorithm generation is confirmed served"
+			zoneState.ForceResign = true
+		})
+		return rm.state.Save()
+	case statepkg.ParallelRolloverStateRetiring:
+		if !zoneState.PublishedSince(r.PhaseStarted) {
+			return nil
+		}
+		rm.state.Mutate(func() {
+			zoneState.Rollover = nil
+			zoneState.ClearTransientWarnings()
+		})
+		metrics.RecordRolloverOperation(domain, "parallel", "disable-complete")
+		return rm.state.Save()
+	}
+	return nil
+}
+
 // StartKSKRollover begins a KSK rollover for a domain.
 //
 // The rollover is one recoverable transaction (RA6X-002): the old KSK's
@@ -114,6 +389,19 @@ func NewRolloverManager(cfg *config.Config, state *statepkg.State) *RolloverMana
 // repaired deterministically by the next signing run, which re-activates the
 // recorded generation from its tag-named copy.
 func (rm *RolloverManager) StartKSKRollover(domain string) error {
+	return rm.StartKSKRolloverFor(domain, statepkg.KeySetPrimary)
+}
+
+// StartKSKRolloverFor begins a KSK rollover in one permanent key set. The
+// primary set uses the legacy live-slot activation transaction; the parallel
+// set is already tag-addressed and changes only its state pointer.
+func (rm *RolloverManager) StartKSKRolloverFor(domain, keySet string) error {
+	if keySet == "" {
+		keySet = statepkg.KeySetPrimary
+	}
+	if keySet != statepkg.KeySetPrimary && keySet != statepkg.KeySetParallel {
+		return fmt.Errorf("unknown key set %q", keySet)
+	}
 	zoneState := rm.state.GetZone(domain)
 	if zoneState == nil {
 		return fmt.Errorf("zone %s not found", domain)
@@ -123,19 +411,23 @@ func (rm *RolloverManager) StartKSKRollover(domain string) error {
 		return fmt.Errorf("rollover already in progress")
 	}
 
-	oldKSK := zoneState.KSK
+	oldKSK := zoneState.KSKForSet(keySet)
 	if oldKSK == nil {
-		return fmt.Errorf("no existing KSK found")
+		return fmt.Errorf("no existing %s KSK found", keySet)
 	}
 
-	slog.Info("[ROLLOVER] Starting KSK rollover", "domain", domain, "old_key_id", oldKSK.ID)
+	slog.Info("[ROLLOVER] Starting KSK rollover", "domain", domain, "key_set", keySet, "old_key_id", oldKSK.ID)
 
 	keyGen := rm.keyGen()
 
 	// A verified backup of the old KSK is required before anything else (R-027,
 	// RA6X-023): the rollover-signing path and DS recovery both load it by ID.
-	if err := rm.BackupKey(domain, "ksk", oldKSK.ID); err != nil {
-		return fmt.Errorf("backing up old KSK before rollover: %w", err)
+	if keySet == statepkg.KeySetPrimary {
+		if err := rm.BackupKey(domain, "ksk", oldKSK.ID); err != nil {
+			return fmt.Errorf("backing up old primary KSK before rollover: %w", err)
+		}
+	} else if _, _, err := keyGen.LoadKeyPairByID(domain, "ksk", oldKSK.ID); err != nil {
+		return fmt.Errorf("verifying old parallel KSK before rollover: %w", err)
 	}
 
 	// Stage the replacement with the EXISTING KSK's algorithm (RA6X-001), not
@@ -152,26 +444,31 @@ func (rm *RolloverManager) StartKSKRollover(domain string) error {
 	rm.state.Mutate(func() {
 		zoneState.Rollover = &statepkg.RolloverState{
 			Type:     "ksk",
+			KeySet:   keySet,
 			State:    statepkg.KSKRolloverStateDSAddWait,
 			OldKeyID: oldKSK.ID,
 			NewKeyID: newKSK.ID,
 			Started:  time.Now().UTC(),
-			Action:   fmt.Sprintf("Publish new DS record at registrar, then run: sigillum-signer rollover complete %s", domain),
+			Action:   fmt.Sprintf("Publish the new %s KSK's DS record at the parent, then run: sigillum-signer rollover complete %s", keySet, domain),
 		}
 
 		// Update KSK in state (zone will now be signed with both during rollover)
-		zoneState.KSK = newKSK
+		zoneState.SetKSKForSet(keySet, newKSK)
 		zoneState.ForceResign = true
 	})
 
-	metrics.RecordRolloverOperation(domain, "ksk", "start")
+	metricType := "ksk"
+	if keySet == statepkg.KeySetParallel {
+		metricType = "ksk-parallel"
+	}
+	metrics.RecordRolloverOperation(domain, metricType, "start")
 	if err := rm.state.Save(); err != nil {
 		if !fsutil.IsCommitted(err) {
 			// Nothing live has changed. Drop the in-memory record; the staged
 			// pair stays on disk (key material is never deleted) and is reused
 			// by a retry, since it is keyed by tag.
 			rm.state.Mutate(func() {
-				zoneState.KSK = oldKSK
+				zoneState.SetKSKForSet(keySet, oldKSK)
 				zoneState.Rollover = nil
 				zoneState.ForceResign = false
 			})
@@ -183,6 +480,9 @@ func (rm *RolloverManager) StartKSKRollover(domain string) error {
 		slog.Warn("[ROLLOVER] rollover state saved but its durability across power loss is uncertain", "domain", domain, "error", err)
 	}
 
+	if keySet == statepkg.KeySetParallel {
+		return nil
+	}
 	return rm.activateRecorded(domain, keyGen, "ksk", newKSK.ID)
 }
 
@@ -250,7 +550,11 @@ func (rm *RolloverManager) CompleteKSKRollover(domain string, dsObservedAt time.
 			r.DSObservedAt.Add(time.Duration(parentDSTTL)*time.Second).Format(time.RFC3339), rm.oldDSRemovalAdvice(zoneState, now))
 		zoneState.ClearTransientWarnings()
 	})
-	metrics.RecordRolloverOperation(domain, "ksk", "ds_propagation")
+	metricType := "ksk"
+	if zoneState.Rollover.RolloverKeySet() == statepkg.KeySetParallel {
+		metricType = "ksk-parallel"
+	}
+	metrics.RecordRolloverOperation(domain, metricType, "ds_propagation")
 	return rm.state.Save()
 }
 
@@ -385,7 +689,11 @@ func (rm *RolloverManager) CheckKSKRollover(domain string) error {
 			zoneState.Rollover = nil
 			zoneState.ClearTransientWarnings()
 		})
-		metrics.RecordRolloverOperation(domain, "ksk", "complete")
+		metricType := "ksk"
+		if r.RolloverKeySet() == statepkg.KeySetParallel {
+			metricType = "ksk-parallel"
+		}
+		metrics.RecordRolloverOperation(domain, metricType, "complete")
 		return rm.state.Save()
 	}
 	return nil
@@ -399,17 +707,29 @@ func (rm *RolloverManager) CheckZSKRollover(domain string) error {
 	}
 
 	now := time.Now().UTC()
-	zsk := zoneState.ZSK
-
-	// Get configurable rollover timing
-	prepublishDays := rm.cfg.DNSSEC.RolloverPrepublish.Duration.Hours() / 24
+	prepublish := rm.cfg.DNSSEC.RolloverPrepublish.Duration
+	type candidate struct {
+		keySet string
+		key    *statepkg.KeyState
+	}
+	candidates := []candidate{{keySet: statepkg.KeySetPrimary, key: zoneState.ZSK}}
+	if zoneState.ParallelZSK != nil {
+		candidates = append(candidates, candidate{keySet: statepkg.KeySetParallel, key: zoneState.ParallelZSK})
+	}
+	// Roll the pair with the earliest expiry first. The single transition slot
+	// serializes the two independently scheduled rollovers.
+	due := candidates[0]
+	for _, c := range candidates[1:] {
+		if c.key.Expires.Before(due.key.Expires) {
+			due = c
+		}
+	}
+	timeUntilExpiry := due.key.Expires.Sub(now)
 
 	// ZSK rollover timeline:
 	// - prepublish_days before expiry: pre-publish new ZSK
 	// - switch_days after prepublish: switch to signing with new ZSK
 	// - on expiry: remove old ZSK
-
-	daysUntilExpiry := zsk.Expires.Sub(now).Hours() / 24
 
 	// Check for existing ZSK rollover
 	if zoneState.Rollover != nil && zoneState.Rollover.Type == "zsk" {
@@ -422,11 +742,15 @@ func (rm *RolloverManager) CheckZSKRollover(domain string) error {
 	// when the ZSK is due rather than letting it silently age past its lifetime
 	// with no signal (R-041).
 	if zoneState.Rollover != nil {
-		if daysUntilExpiry <= prepublishDays {
+		if timeUntilExpiry <= prepublish {
+			label := "ZSK"
+			if due.keySet == statepkg.KeySetParallel {
+				label = "parallel ZSK"
+			}
 			rm.state.Mutate(func() {
 				zoneState.AddWarning(fmt.Sprintf(
-					"ZSK rollover is due (expires in ~%.0f days) but is blocked by the in-progress %s rollover; complete that rollover to resume automatic ZSK rollover",
-					daysUntilExpiry, zoneState.Rollover.Type))
+					"%s rollover is due (expires in ~%.0f days) but is blocked by the in-progress %s rollover; complete that rollover to resume automatic ZSK rollover",
+					label, timeUntilExpiry.Hours()/24, zoneState.Rollover.Type))
 			})
 			return rm.state.Save()
 		}
@@ -438,26 +762,38 @@ func (rm *RolloverManager) CheckZSKRollover(domain string) error {
 	// across the window). The old `daysUntilExpiry > 0` guard meant an
 	// expired ZSK never rolled at all: automation silently stopped and the
 	// zone kept signing with the overdue key forever.
-	if daysUntilExpiry <= prepublishDays {
-		return rm.startZSKRollover(domain, zoneState)
+	if timeUntilExpiry <= prepublish {
+		return rm.startZSKRolloverFor(domain, zoneState, due.keySet)
 	}
 
 	return nil
 }
 
 func (rm *RolloverManager) startZSKRollover(domain string, zoneState *statepkg.ZoneState) error {
+	return rm.startZSKRolloverFor(domain, zoneState, statepkg.KeySetPrimary)
+}
+
+func (rm *RolloverManager) startZSKRolloverFor(domain string, zoneState *statepkg.ZoneState, keySet string) error {
 	// Don't start if there's already a rollover in progress
 	if zoneState.Rollover != nil {
 		return nil
 	}
 
-	oldZSK := zoneState.ZSK
-	slog.Info("[ROLLOVER] Starting automatic ZSK rollover", "domain", domain, "old_key_id", oldZSK.ID)
+	oldZSK := zoneState.ZSKForSet(keySet)
+	if oldZSK == nil {
+		return fmt.Errorf("no existing %s ZSK found", keySet)
+	}
+	slog.Info("[ROLLOVER] Starting automatic ZSK rollover", "domain", domain, "key_set", keySet, "old_key_id", oldZSK.ID)
 
 	// Verified backup of the old key first (R-027, RA6X-023): the pre-publish and
 	// signing phases load the old ZSK from it by ID.
-	if err := rm.BackupKey(domain, "zsk", oldZSK.ID); err != nil {
-		return fmt.Errorf("backing up old ZSK before rollover: %w", err)
+	keyGen := rm.keyGen()
+	if keySet == statepkg.KeySetPrimary {
+		if err := rm.BackupKey(domain, "zsk", oldZSK.ID); err != nil {
+			return fmt.Errorf("backing up old primary ZSK before rollover: %w", err)
+		}
+	} else if _, _, err := keyGen.LoadKeyPairByID(domain, "zsk", oldZSK.ID); err != nil {
+		return fmt.Errorf("verifying old parallel ZSK before rollover: %w", err)
 	}
 
 	// Stage the new ZSK with the EXISTING ZSK's algorithm, not the current
@@ -466,7 +802,6 @@ func (rm *RolloverManager) startZSKRollover(domain string, zoneState *statepkg.Z
 	// while the KSK stays the old one — an unintended algorithm mismatch that
 	// must instead go through the dedicated `rollover algorithm` flow. The live
 	// pair is untouched until the record below is on disk (RA6X-002).
-	keyGen := rm.keyGen()
 	newZSK, err := keyGen.StageZSK(domain, oldZSK.Algorithm)
 	if err != nil {
 		return fmt.Errorf("generating new ZSK: %w", err)
@@ -475,6 +810,7 @@ func (rm *RolloverManager) startZSKRollover(domain string, zoneState *statepkg.Z
 	rm.state.Mutate(func() {
 		zoneState.Rollover = &statepkg.RolloverState{
 			Type:     "zsk",
+			KeySet:   keySet,
 			State:    statepkg.ZSKRolloverStatePrePublish,
 			OldKeyID: oldZSK.ID,
 			NewKeyID: newZSK.ID,
@@ -486,7 +822,11 @@ func (rm *RolloverManager) startZSKRollover(domain string, zoneState *statepkg.Z
 		// Don't update zoneState.ZSK yet - we keep signing with old key during pre-publish
 	})
 
-	metrics.RecordRolloverOperation(domain, "zsk", "start")
+	metricType := "zsk"
+	if keySet == statepkg.KeySetParallel {
+		metricType = "zsk-parallel"
+	}
+	metrics.RecordRolloverOperation(domain, metricType, "start")
 	if err := rm.state.Save(); err != nil {
 		if !fsutil.IsCommitted(err) {
 			rm.state.Mutate(func() {
@@ -501,6 +841,9 @@ func (rm *RolloverManager) startZSKRollover(domain string, zoneState *statepkg.Z
 
 	// The live ZSK slot holds the NEW key during pre-publish (signing loads the
 	// old one by ID from its tag-named copy).
+	if keySet == statepkg.KeySetParallel {
+		return nil
+	}
 	return rm.activateRecorded(domain, keyGen, "zsk", newZSK.ID)
 }
 
@@ -553,6 +896,7 @@ func (rm *RolloverManager) zskRetireFloor(zoneState *statepkg.ZoneState) time.Du
 
 func (rm *RolloverManager) handleZSKRolloverState(domain string, zoneState *statepkg.ZoneState) error {
 	rollover := zoneState.Rollover
+	keySet := rollover.RolloverKeySet()
 	now := time.Now().UTC()
 
 	switchDuration := rm.cfg.DNSSEC.RolloverSwitch.Duration
@@ -606,9 +950,15 @@ func (rm *RolloverManager) handleZSKRolloverState(domain string, zoneState *stat
 		}
 
 		slog.Info("[ROLLOVER] ZSK rollover: switching to new key", "domain", domain, "new_key_id", rollover.NewKeyID)
-		newZSK, _, err := rm.keyGen().EnsureLiveKey(domain, "zsk", rollover.NewKeyID)
+		var newZSK *dns.DNSKEY
+		var err error
+		if keySet == statepkg.KeySetParallel {
+			newZSK, _, err = rm.keyGen().LoadKeyPairByID(domain, "zsk", rollover.NewKeyID)
+		} else {
+			newZSK, _, err = rm.keyGen().EnsureLiveKey(domain, "zsk", rollover.NewKeyID)
+		}
 		if err != nil {
-			return fmt.Errorf("loading new ZSK: %w", err)
+			return fmt.Errorf("loading new %s ZSK: %w", keySet, err)
 		}
 		rm.state.Mutate(func() {
 			rollover.State = statepkg.ZSKRolloverStateSigning
@@ -616,7 +966,7 @@ func (rm *RolloverManager) handleZSKRolloverState(domain string, zoneState *stat
 			rollover.PhaseFirstSigned = time.Time{} // the signing phase stamps its own first publication
 			rollover.PhaseHorizon = time.Time{}
 			rollover.Action = "Automatic: signing with new ZSK, old ZSK still published"
-			zoneState.ZSK = &statepkg.KeyState{
+			zoneState.SetZSKForSet(keySet, &statepkg.KeyState{
 				ID: newZSK.KeyTag(),
 				// Algorithm comes from the key itself — the config may
 				// have changed since this key was generated.
@@ -624,7 +974,7 @@ func (rm *RolloverManager) handleZSKRolloverState(domain string, zoneState *stat
 				Created:     rollover.Started,
 				Expires:     rollover.Started.Add(rm.cfg.GetZoneZSKLifetime(domain)),
 				RolloverDue: rollover.Started.Add(time.Duration(float64(rm.cfg.GetZoneZSKLifetime(domain)) * 0.75)),
-			}
+			})
 			zoneState.ForceResign = true
 		})
 		return rm.state.Save()
@@ -665,7 +1015,11 @@ func (rm *RolloverManager) handleZSKRolloverState(domain string, zoneState *stat
 			zoneState.ForceResign = true
 			zoneState.ClearTransientWarnings()
 		})
-		metrics.RecordRolloverOperation(domain, "zsk", "complete")
+		metricType := "zsk"
+		if keySet == statepkg.KeySetParallel {
+			metricType = "zsk-parallel"
+		}
+		metrics.RecordRolloverOperation(domain, metricType, "complete")
 		slog.Info("[ROLLOVER] ZSK rollover completed automatically", "domain", domain)
 		return rm.state.Save()
 	}
@@ -732,6 +1086,9 @@ func (rm *RolloverManager) StartAlgorithmRollover(domain, targetAlgorithm string
 	oldAlgorithm := zoneState.KSK.Algorithm
 	if oldAlgorithm == targetAlgorithm {
 		return fmt.Errorf("zone already using algorithm %s", targetAlgorithm)
+	}
+	if zoneState.ParallelKSK != nil && zoneState.ParallelKSK.Algorithm == targetAlgorithm {
+		return fmt.Errorf("algorithm %s is already the zone's permanent parallel algorithm; choose a distinct primary algorithm", targetAlgorithm)
 	}
 	oldKSKState := zoneState.KSK
 	oldZSKState := zoneState.ZSK

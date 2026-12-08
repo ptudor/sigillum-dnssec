@@ -1,6 +1,7 @@
 package validate
 
 import (
+	"crypto"
 	"crypto/ed25519"
 	"crypto/rand"
 	"encoding/base64"
@@ -16,6 +17,45 @@ type signedFixture struct {
 	key  *dns.DNSKEY
 	priv ed25519.PrivateKey
 	soa  []dns.RR
+}
+
+func generatedKey(t *testing.T, owner string, algorithm uint8) (*dns.DNSKEY, crypto.Signer) {
+	t.Helper()
+	key := &dns.DNSKEY{
+		Hdr:       dns.RR_Header{Name: owner, Rrtype: dns.TypeDNSKEY, Class: dns.ClassINET, Ttl: 3600},
+		Flags:     256,
+		Protocol:  3,
+		Algorithm: algorithm,
+	}
+	bits := 256
+	privateKey, err := key.Generate(bits)
+	if err != nil {
+		t.Fatal(err)
+	}
+	signer, ok := privateKey.(crypto.Signer)
+	if !ok {
+		t.Fatalf("generated private key for algorithm %d is %T, not crypto.Signer", algorithm, privateKey)
+	}
+	return key, signer
+}
+
+func signWithKey(t *testing.T, rrset []dns.RR, key *dns.DNSKEY, privateKey crypto.Signer, inc, exp time.Time) *dns.RRSIG {
+	t.Helper()
+	sig := &dns.RRSIG{
+		Hdr:         dns.RR_Header{Name: rrset[0].Header().Name, Rrtype: dns.TypeRRSIG, Class: dns.ClassINET, Ttl: rrset[0].Header().Ttl},
+		TypeCovered: rrset[0].Header().Rrtype,
+		Algorithm:   key.Algorithm,
+		Labels:      uint8(dns.CountLabel(rrset[0].Header().Name)),
+		OrigTtl:     rrset[0].Header().Ttl,
+		Expiration:  uint32(exp.Unix()),
+		Inception:   uint32(inc.Unix()),
+		KeyTag:      key.KeyTag(),
+		SignerName:  rrset[0].Header().Name,
+	}
+	if err := sig.Sign(privateKey, rrset); err != nil {
+		t.Fatal(err)
+	}
+	return sig
 }
 
 func newSignedFixture(t *testing.T, owner string, flags uint16) *signedFixture {
@@ -110,4 +150,39 @@ func TestEvalRRSIGCover_OrderIndependence(t *testing.T) {
 			t.Errorf("earliest expiry must be reported: got %v, want %v", e.expiredExp, want)
 		}
 	})
+}
+
+func TestEvalRRSIGCoverAllAlgorithms_RequiresEveryAlgorithm(t *testing.T) {
+	now := time.Now()
+	owner := "parallel.example."
+	rrset := []dns.RR{&dns.SOA{
+		Hdr: dns.RR_Header{Name: owner, Rrtype: dns.TypeSOA, Class: dns.ClassINET, Ttl: 3600},
+		Ns:  "ns1." + owner, Mbox: "admin." + owner, Serial: 1,
+		Refresh: 3600, Retry: 900, Expire: 604800, Minttl: 300,
+	}}
+	edKey, edPrivate := generatedKey(t, owner, dns.ED25519)
+	ecdsaKey, ecdsaPrivate := generatedKey(t, owner, dns.ECDSAP256SHA256)
+	edSig := signWithKey(t, rrset, edKey, edPrivate, now.Add(-time.Hour), now.Add(24*time.Hour))
+	ecdsaSig := signWithKey(t, rrset, ecdsaKey, ecdsaPrivate, now.Add(-time.Hour), now.Add(12*time.Hour))
+	keys := []*dns.DNSKEY{edKey, ecdsaKey}
+
+	missing := evalRRSIGCoverAllAlgorithms(append(append([]dns.RR{}, rrset...), edSig), dns.TypeSOA, keys, now)
+	if missing.valid || len(missing.missingAlgorithms) != 1 || missing.missingAlgorithms[0] != dns.ECDSAP256SHA256 {
+		t.Fatalf("one-algorithm answer = %+v, want ECDSAP256SHA256 missing", missing)
+	}
+
+	complete := evalRRSIGCoverAllAlgorithms(append(append([]dns.RR{}, rrset...), edSig, ecdsaSig), dns.TypeSOA, keys, now)
+	if !complete.valid || complete.broken || complete.expired || len(complete.missingAlgorithms) != 0 {
+		t.Fatalf("two-algorithm answer = %+v, want valid", complete)
+	}
+	wantExpiration := time.Unix(int64(ecdsaSig.Expiration), 0).UTC()
+	if !complete.validExp.Equal(wantExpiration) {
+		t.Fatalf("earliest valid expiration = %v, want %v", complete.validExp, wantExpiration)
+	}
+
+	corrupt(ecdsaSig)
+	broken := evalRRSIGCoverAllAlgorithms(append(append([]dns.RR{}, rrset...), edSig, ecdsaSig), dns.TypeSOA, keys, now)
+	if broken.valid || !broken.broken || len(broken.brokenAlgorithms) != 1 || broken.brokenAlgorithms[0] != dns.ECDSAP256SHA256 {
+		t.Fatalf("corrupt second-algorithm answer = %+v, want ECDSAP256SHA256 broken", broken)
+	}
 }

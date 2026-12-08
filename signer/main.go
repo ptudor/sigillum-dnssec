@@ -160,6 +160,7 @@ visibility at authoritative nameservers, and SOA serial consistency.`,
 		Args:  cobra.ExactArgs(1),
 		RunE:  runRolloverStart,
 	}
+	rolloverStartCmd.Flags().String("key-set", statepkg.KeySetPrimary, "KSK pair to roll (primary or parallel)")
 
 	rolloverStatusCmd := &cobra.Command{
 		Use:   "status <domain>",
@@ -187,6 +188,25 @@ visibility at authoritative nameservers, and SOA serial consistency.`,
 	}
 
 	rolloverCmd.AddCommand(rolloverStartCmd, rolloverStatusCmd, rolloverCompleteCmd, rolloverAlgorithmCmd)
+
+	parallelCmd := &cobra.Command{
+		Use:   "parallel",
+		Short: "Permanent multi-algorithm signing",
+	}
+	parallelEnableCmd := &cobra.Command{
+		Use:   "enable <domain> <algorithm>",
+		Short: "Add a permanent second KSK/ZSK algorithm pair",
+		Args:  cobra.ExactArgs(2),
+		RunE:  runParallelEnable,
+	}
+	parallelDisableCmd := &cobra.Command{
+		Use:   "disable <domain>",
+		Short: "Safely retire the permanent second algorithm pair",
+		Args:  cobra.ExactArgs(1),
+		RunE:  runParallelDisable,
+	}
+	parallelDisableCmd.Flags().Bool("force", false, "start the parent-DS TTL wait without verifying the parallel DS is absent (dangerous)")
+	parallelCmd.AddCommand(parallelEnableCmd, parallelDisableCmd)
 
 	// ds command
 	dsCmd := &cobra.Command{
@@ -240,7 +260,7 @@ visibility at authoritative nameservers, and SOA serial consistency.`,
 	importCmd := newImportCmd()
 
 	// Add all commands
-	rootCmd.AddCommand(versionCmd, serveCmd, signCmd, resignCmd, statusCmd, validateCmd, addCmd, removeCmd, rolloverCmd, dsCmd, dnskeyCmd, importCmd, registrarCmd)
+	rootCmd.AddCommand(versionCmd, serveCmd, signCmd, resignCmd, statusCmd, validateCmd, addCmd, removeCmd, rolloverCmd, parallelCmd, dsCmd, dnskeyCmd, importCmd, registrarCmd)
 
 	if err := rootCmd.Execute(); err != nil {
 		os.Exit(1)
@@ -878,6 +898,7 @@ func runSign(cmd *cobra.Command, args []string) error {
 			"ZSK":       rollover.CheckZSKRollover,
 			"KSK":       rollover.CheckKSKRollover,
 			"algorithm": rollover.CheckAlgorithmRollover,
+			"parallel":  rollover.CheckParallelRollover,
 		} {
 			if err := check(domain); err != nil && !fsutil.IsCommitted(err) {
 				slog.Error("[ROLLOVER] rollover check failed", "domain", domain, "rollover", name, "error", err)
@@ -1030,6 +1051,8 @@ func runStatus(cmd *cobra.Command, args []string) error {
 			SignaturesExp:   zoneState.SignaturesExp,
 			KSK:             zoneState.KSK,
 			ZSK:             zoneState.ZSK,
+			ParallelKSK:     zoneState.ParallelKSK,
+			ParallelZSK:     zoneState.ParallelZSK,
 			Rollover:        zoneState.Rollover,
 			Warnings:        zoneState.Warnings,
 			Errors:          zoneState.Errors,
@@ -1352,6 +1375,130 @@ func runRemove(cmd *cobra.Command, args []string) error {
 	return nil
 }
 
+// runParallelEnable adds a permanent second algorithm pair and immediately
+// publishes a fully signed zone generation. The parent DS is deliberately not
+// changed here: operators must first confirm the new DNSKEYs and signatures
+// are served and wait out the prior generation's cache lifetime.
+func runParallelEnable(cmd *cobra.Command, args []string) error {
+	domain, algorithm := args[0], args[1]
+	if _, err := signerpkg.AlgorithmFromName(algorithm); err != nil {
+		return fmt.Errorf("invalid algorithm: %w", err)
+	}
+
+	cfg, state, unlock, err := loadConfigStateLocked()
+	if err != nil {
+		return err
+	}
+	defer unlock()
+	zoneState := state.GetZone(domain)
+	if zoneState == nil {
+		return fmt.Errorf("domain %q is not managed", domain)
+	}
+
+	manager := signerpkg.NewRolloverManager(cfg, state)
+	if err := manager.EnableParallelSigning(domain, algorithm); err != nil {
+		return fmt.Errorf("enabling permanent parallel signing: %w", err)
+	}
+	if err := signerpkg.NewSigner(cfg, state).SignZone(domain); err != nil {
+		recordSigningFailure(state, domain, err)
+		return fmt.Errorf("parallel signing is recorded but the first dual-signing pass failed; the previous signed zone was kept and `sigillum-signer sign` will retry: %w", err)
+	}
+	if err := persistState(state); err != nil {
+		return fmt.Errorf("saving state: %w", err)
+	}
+
+	served, deployErr := runPostSignHook(cfg, state, domain, zoneState.Path)
+	parallelKSK, err := signerpkg.NewKeyGenerator(cfg).LoadPublicKeyByID(domain, "ksk", zoneState.ParallelKSK.ID)
+	if err != nil {
+		return fmt.Errorf("parallel signing is enabled, but loading its KSK to print the DS failed: %w", err)
+	}
+
+	fmt.Printf("Permanent parallel signing enabled for %s.\n", domain)
+	fmt.Printf("Primary algorithm:  %s\n", zoneState.KSK.Algorithm)
+	fmt.Printf("Parallel algorithm: %s\n\n", zoneState.ParallelKSK.Algorithm)
+	fmt.Println("The zone now publishes both KSK/ZSK pairs and every authoritative RRset is signed by both algorithms.")
+	fmt.Println("Parallel DS record:")
+	fmt.Println(signerpkg.FormatDSRecordsFromKey(domain, parallelKSK))
+	fmt.Println()
+
+	floorSeconds := zoneState.PublishedDNSKEYTTL
+	if zoneState.PublishedMaxRRSIGTTL > floorSeconds {
+		floorSeconds = zoneState.PublishedMaxRRSIGTTL
+	}
+	if served && !zoneState.PublishedAt.IsZero() {
+		safeAfter := zoneState.PublishedAt.Add(time.Duration(floorSeconds) * time.Second)
+		// A previous generation may have carried longer TTLs than the one just
+		// published. Confirmation remembers those cache horizons; never shorten
+		// the DS holdback merely because TTLs were lowered for this generation.
+		if zoneState.DNSKEYCacheHorizon.After(safeAfter) {
+			safeAfter = zoneState.DNSKEYCacheHorizon
+		}
+		if zoneState.RRSIGCacheHorizon.After(safeAfter) {
+			safeAfter = zoneState.RRSIGCacheHorizon
+		}
+		fmt.Printf("Do not publish the parallel DS before %s: older caches may not contain the new keys and signatures until then.\n", safeAfter.Format(time.RFC3339))
+	} else {
+		fmt.Println("Do not publish the parallel DS yet: first confirm this generation is served by every authoritative server, then wait one maximum DNSKEY/RRSIG TTL.")
+	}
+	fmt.Println("The zone can remain dual-signed without that DS; the classical parent path continues to validate, while direct authoritative checks can exercise the parallel signatures.")
+	if note := signerpkg.AlgorithmAdvisory(algorithm); note != "" {
+		fmt.Println()
+		fmt.Println(note)
+	}
+	if deployErr != nil {
+		return reportDeployment(domain, served, deployErr)
+	}
+	return nil
+}
+
+func runParallelDisable(cmd *cobra.Command, args []string) error {
+	domain := args[0]
+	cfg, state, unlock, err := loadConfigStateLocked()
+	if err != nil {
+		return err
+	}
+	defer unlock()
+	zoneState := state.GetZone(domain)
+	if zoneState == nil {
+		return fmt.Errorf("domain %q is not managed", domain)
+	}
+	if !zoneState.HasParallelSigning() {
+		return fmt.Errorf("domain %q does not have permanent parallel signing enabled", domain)
+	}
+
+	force := false
+	if cmd != nil {
+		force, _ = cmd.Flags().GetBool("force")
+	}
+	manager := newRolloverManager(cfg, state)
+	if force {
+		fmt.Println("Warning: --force set; skipping verification that every parallel-algorithm DS is absent at the parent.")
+		if err := manager.StartParallelDisable(domain, time.Now().UTC(), cfg.ParentDSTTLFallbackSeconds()); err != nil {
+			return fmt.Errorf("starting forced parallel-signing removal: %w", err)
+		}
+	} else {
+		if err := manager.BeginParallelDisable(domain); err != nil {
+			return fmt.Errorf("starting parallel-signing removal: %w", err)
+		}
+		// Try registrar automation and the parent observation immediately. If
+		// either is not configured or propagation is incomplete, the daemon (or
+		// the next one-shot sign) resumes this exact phase.
+		if err := manager.CheckParallelRollover(domain); err != nil && !fsutil.IsCommitted(err) {
+			return fmt.Errorf("checking parallel DS removal: %w", err)
+		}
+	}
+
+	zs := state.GetZone(domain)
+	if force {
+		fmt.Printf("Forced parallel-signing removal started for %s.\n", domain)
+	} else {
+		fmt.Printf("Safe parallel-signing removal started for %s.\n", domain)
+	}
+	fmt.Printf("Both algorithms continue signing during phase %s.\n", zs.Rollover.State)
+	fmt.Printf("Next action: %s\n", zs.Rollover.Action)
+	return nil
+}
+
 // runRolloverStart begins a KSK rollover
 func runRolloverStart(cmd *cobra.Command, args []string) error {
 	domain := args[0]
@@ -1373,8 +1520,19 @@ func runRolloverStart(cmd *cobra.Command, args []string) error {
 
 	slog.Info("[CLI] Starting KSK rollover", "domain", domain)
 
+	// Keep the direct-call contract used by integrations and tests: callers
+	// that do not come through Cobra get the historical primary-key rollover.
+	keySet := statepkg.KeySetPrimary
+	if cmd != nil {
+		if selected, flagErr := cmd.Flags().GetString("key-set"); flagErr == nil && selected != "" {
+			keySet = selected
+		}
+	}
+	if keySet != statepkg.KeySetPrimary && keySet != statepkg.KeySetParallel {
+		return fmt.Errorf("--key-set must be %q or %q", statepkg.KeySetPrimary, statepkg.KeySetParallel)
+	}
 	rollover := signerpkg.NewRolloverManager(cfg, state)
-	if err := rollover.StartKSKRollover(domain); err != nil {
+	if err := rollover.StartKSKRolloverFor(domain, keySet); err != nil {
 		return fmt.Errorf("starting rollover: %w", err)
 	}
 
@@ -1395,7 +1553,12 @@ func runRolloverStart(cmd *cobra.Command, args []string) error {
 	fmt.Printf("KSK rollover started for %s.\n\n", domain)
 	fmt.Println("Both keys are now in the zone. Add the NEW DS record at your registrar:")
 	keyGen := signerpkg.NewKeyGenerator(cfg)
-	kskKey, err := keyGen.LoadPublicKey(domain, "ksk")
+	var kskKey *dns.DNSKEY
+	if keySet == statepkg.KeySetParallel {
+		kskKey, err = keyGen.LoadPublicKeyByID(domain, "ksk", zoneState.ParallelKSK.ID)
+	} else {
+		kskKey, err = keyGen.LoadPublicKey(domain, "ksk")
+	}
 	if err != nil {
 		return fmt.Errorf("loading new KSK for DS: %w", err)
 	}
@@ -1479,7 +1642,12 @@ func runRolloverComplete(cmd *cobra.Command, args []string) error {
 		fmt.Println("Warning: --force set; skipping the parent-DS check. The old key is retired after the configured parent_ds_ttl from now.")
 	} else {
 		keyGen := signerpkg.NewKeyGenerator(cfg)
-		newKSK, err := keyGen.LoadPublicKey(domain, "ksk")
+		var newKSK *dns.DNSKEY
+		if rollover.Type == "ksk" && rollover.RolloverKeySet() == statepkg.KeySetParallel {
+			newKSK, err = keyGen.LoadPublicKeyByID(domain, "ksk", rollover.NewKeyID)
+		} else {
+			newKSK, err = keyGen.LoadPublicKey(domain, "ksk")
+		}
 		if err != nil {
 			return fmt.Errorf("loading the new KSK to verify its DS: %w", err)
 		}
@@ -1646,30 +1814,53 @@ func runDS(cmd *cobra.Command, args []string) error {
 		return fmt.Errorf("no KSK found for %s", domain)
 	}
 
-	// Load the actual key to compute DS (public half is sufficient)
+	// Load the permanent KSKs (public halves only). Rollover-only old keys are
+	// intentionally omitted; registrar commands remain phase-aware for those.
 	keyGen := signerpkg.NewKeyGenerator(cfg)
 	ksk, err := keyGen.LoadPublicKey(domain, "ksk")
 	if err != nil {
 		return fmt.Errorf("loading KSK: %w", err)
 	}
 
+	ksks := []*dns.DNSKEY{ksk}
+	if zoneState.ParallelKSK != nil {
+		parallel, err := keyGen.LoadPublicKeyByID(domain, "ksk", zoneState.ParallelKSK.ID)
+		if err != nil {
+			return fmt.Errorf("loading parallel KSK: %w", err)
+		}
+		ksks = append(ksks, parallel)
+	}
+
 	if jsonOutput {
-		ds := signerpkg.ComputeDS(domain, ksk, dns.SHA256)
-		out := struct {
+		type dsJSON struct {
 			Domain     string `json:"domain"`
 			KeyTag     uint16 `json:"key_tag"`
 			Algorithm  uint8  `json:"algorithm"`
 			DigestType uint8  `json:"digest_type"`
 			Digest     string `json:"digest"`
 			Record     string `json:"record"`
-		}{
-			Domain:     domain,
-			KeyTag:     ds.KeyTag,
-			Algorithm:  ds.Algorithm,
-			DigestType: ds.DigestType,
-			Digest:     ds.Digest,
-			Record:     ds.String(),
 		}
+		out := struct {
+			Domain     string   `json:"domain"`
+			KeyTag     uint16   `json:"key_tag"`
+			Algorithm  uint8    `json:"algorithm"`
+			DigestType uint8    `json:"digest_type"`
+			Digest     string   `json:"digest"`
+			Record     string   `json:"record"`
+			Records    []dsJSON `json:"records"`
+		}{Domain: domain}
+		for _, key := range ksks {
+			ds := signerpkg.ComputeDS(domain, key, dns.SHA256)
+			out.Records = append(out.Records, dsJSON{
+				Domain: domain, KeyTag: ds.KeyTag, Algorithm: ds.Algorithm,
+				DigestType: ds.DigestType, Digest: ds.Digest, Record: ds.String(),
+			})
+		}
+		// Preserve the pre-1.3 single-record fields for existing consumers;
+		// records is the complete permanent set.
+		first := out.Records[0]
+		out.KeyTag, out.Algorithm, out.DigestType = first.KeyTag, first.Algorithm, first.DigestType
+		out.Digest, out.Record = first.Digest, first.Record
 		data, err := json.MarshalIndent(out, "", "  ")
 		if err != nil {
 			return fmt.Errorf("marshaling DS: %w", err)
@@ -1678,8 +1869,12 @@ func runDS(cmd *cobra.Command, args []string) error {
 		return nil
 	}
 
-	dsOutput := signerpkg.FormatDSRecordsFromKey(domain, ksk)
-	fmt.Println(dsOutput)
+	for i, key := range ksks {
+		if i > 0 {
+			fmt.Println()
+		}
+		fmt.Println(signerpkg.FormatDSRecordsFromKey(domain, key))
+	}
 	return nil
 }
 
@@ -1700,7 +1895,7 @@ func runDNSKEY(cmd *cobra.Command, args []string) error {
 
 	// Load the actual keys (public halves only)
 	keyGen := signerpkg.NewKeyGenerator(cfg)
-	var ksk, zsk *dns.DNSKEY
+	var ksk, zsk, parallelKSK, parallelZSK *dns.DNSKEY
 
 	if zoneState.KSK != nil {
 		ksk, err = keyGen.LoadPublicKey(domain, "ksk")
@@ -1715,6 +1910,18 @@ func runDNSKEY(cmd *cobra.Command, args []string) error {
 			slog.Warn("[CLI] Failed to load ZSK", "error", err)
 		}
 	}
+	if zoneState.ParallelKSK != nil {
+		parallelKSK, err = keyGen.LoadPublicKeyByID(domain, "ksk", zoneState.ParallelKSK.ID)
+		if err != nil {
+			slog.Warn("[CLI] Failed to load parallel KSK", "error", err)
+		}
+	}
+	if zoneState.ParallelZSK != nil {
+		parallelZSK, err = keyGen.LoadPublicKeyByID(domain, "zsk", zoneState.ParallelZSK.ID)
+		if err != nil {
+			slog.Warn("[CLI] Failed to load parallel ZSK", "error", err)
+		}
+	}
 
 	if jsonOutput {
 		type keyJSON struct {
@@ -1726,9 +1933,11 @@ func runDNSKEY(cmd *cobra.Command, args []string) error {
 			Record    string `json:"record"`
 		}
 		out := struct {
-			Domain string   `json:"domain"`
-			KSK    *keyJSON `json:"ksk,omitempty"`
-			ZSK    *keyJSON `json:"zsk,omitempty"`
+			Domain      string   `json:"domain"`
+			KSK         *keyJSON `json:"ksk,omitempty"`
+			ZSK         *keyJSON `json:"zsk,omitempty"`
+			ParallelKSK *keyJSON `json:"parallel_ksk,omitempty"`
+			ParallelZSK *keyJSON `json:"parallel_zsk,omitempty"`
 		}{Domain: domain}
 
 		if ksk != nil {
@@ -1745,6 +1954,20 @@ func runDNSKEY(cmd *cobra.Command, args []string) error {
 				KeyTag: zsk.KeyTag(), Record: zsk.String(),
 			}
 		}
+		if parallelKSK != nil {
+			out.ParallelKSK = &keyJSON{
+				Flags: parallelKSK.Flags, Protocol: parallelKSK.Protocol,
+				Algorithm: parallelKSK.Algorithm, PublicKey: parallelKSK.PublicKey,
+				KeyTag: parallelKSK.KeyTag(), Record: parallelKSK.String(),
+			}
+		}
+		if parallelZSK != nil {
+			out.ParallelZSK = &keyJSON{
+				Flags: parallelZSK.Flags, Protocol: parallelZSK.Protocol,
+				Algorithm: parallelZSK.Algorithm, PublicKey: parallelZSK.PublicKey,
+				KeyTag: parallelZSK.KeyTag(), Record: parallelZSK.String(),
+			}
+		}
 
 		data, err := json.MarshalIndent(out, "", "  ")
 		if err != nil {
@@ -1756,5 +1979,10 @@ func runDNSKEY(cmd *cobra.Command, args []string) error {
 
 	dnskeyOutput := signerpkg.FormatDNSKEYRecordsFromKeys(domain, ksk, zsk)
 	fmt.Println(dnskeyOutput)
+	if parallelKSK != nil || parallelZSK != nil {
+		fmt.Println()
+		fmt.Println(";; Permanent parallel key pair")
+		fmt.Println(signerpkg.FormatDNSKEYRecordsFromKeys(domain, parallelKSK, parallelZSK))
+	}
 	return nil
 }

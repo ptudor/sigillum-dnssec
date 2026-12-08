@@ -3,6 +3,7 @@ package metrics
 import (
 	"expvar"
 	"sync"
+	"time"
 
 	statepkg "github.com/ptudor/sigillum-dnssec/signer/internal/state"
 
@@ -188,11 +189,23 @@ func UpdateZoneMetrics(state *statepkg.State, configured ...string) {
 		if !zone.SignaturesExp.IsZero() {
 			signatureExpiryTimestamp.WithLabelValues(domain).Set(float64(zone.SignaturesExp.Unix()))
 		}
-		if zone.KSK != nil && !zone.KSK.Expires.IsZero() {
-			kskExpiryTimestamp.WithLabelValues(domain).Set(float64(zone.KSK.Expires.Unix()))
+		kskExpiry := time.Time{}
+		for _, key := range []*statepkg.KeyState{zone.KSK, zone.ParallelKSK} {
+			if key != nil && !key.Expires.IsZero() && (kskExpiry.IsZero() || key.Expires.Before(kskExpiry)) {
+				kskExpiry = key.Expires
+			}
 		}
-		if zone.ZSK != nil && !zone.ZSK.Expires.IsZero() {
-			zskExpiryTimestamp.WithLabelValues(domain).Set(float64(zone.ZSK.Expires.Unix()))
+		if !kskExpiry.IsZero() {
+			kskExpiryTimestamp.WithLabelValues(domain).Set(float64(kskExpiry.Unix()))
+		}
+		zskExpiry := time.Time{}
+		for _, key := range []*statepkg.KeyState{zone.ZSK, zone.ParallelZSK} {
+			if key != nil && !key.Expires.IsZero() && (zskExpiry.IsZero() || key.Expires.Before(zskExpiry)) {
+				zskExpiry = key.Expires
+			}
+		}
+		if !zskExpiry.IsZero() {
+			zskExpiryTimestamp.WithLabelValues(domain).Set(float64(zskExpiry.Unix()))
 		}
 
 		// Rollover status. R-021: zero ALL supported rollover-type series for this

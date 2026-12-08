@@ -110,6 +110,44 @@ func TestMLDSA44_ClassicalAddHasNoAdvisory(t *testing.T) {
 	}
 }
 
+func TestMLDSA44_ParallelEnableCLI(t *testing.T) {
+	dir, zonePath := mldsaCLIFixture(t, "ED25519")
+	var err error
+	_ = captureStdout(t, func() { err = runAdd(nil, []string{"pq.example", zonePath}) })
+	if err != nil {
+		t.Fatalf("add: %v", err)
+	}
+
+	out := captureStdout(t, func() { err = runParallelEnable(nil, []string{"pq.example", "MLDSA44"}) })
+	if err != nil {
+		t.Fatalf("parallel enable: %v\n%s", err, out)
+	}
+	for _, want := range []string{
+		"Permanent parallel signing enabled",
+		"Primary algorithm:  ED25519",
+		"Parallel algorithm: MLDSA44",
+		"Algorithm: 18 (MLDSA44)",
+		"Do not publish the parallel DS before",
+		mldsaAdvisoryMarker,
+	} {
+		if !strings.Contains(out, want) {
+			t.Errorf("parallel-enable output lacks %q:\n%s", want, out)
+		}
+	}
+	keys, sigs := signedAlgorithms(t, dir, "pq.example")
+	if keys[dns.ED25519] != 2 || keys[18] != 2 || sigs[dns.ED25519] == 0 || sigs[dns.ED25519] != sigs[18] {
+		t.Fatalf("parallel zone: DNSKEY algorithms %v, RRSIG algorithms %v", keys, sigs)
+	}
+	st, err := statepkg.LoadState(filepath.Join(dir, "state.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	zs := st.GetZone("pq.example")
+	if zs == nil || !zs.HasParallelSigning() || zs.KSK.Algorithm != "ED25519" || zs.ParallelKSK.Algorithm != "MLDSA44" || zs.Rollover != nil {
+		t.Fatalf("permanent parallel state: %+v", zs)
+	}
+}
+
 // `rollover algorithm <zone> MLDSA44` signs with both algorithms, prints the
 // new DS record and the advisory; a rollover that cannot start prints neither.
 func TestMLDSA44_RolloverAlgorithmCLI(t *testing.T) {

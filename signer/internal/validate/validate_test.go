@@ -201,6 +201,23 @@ func TestDNSKEYCheck(t *testing.T) {
 		t.Fatal("the authoritative server must have received the DNSKEY query")
 	}
 
+	// Permanent parallel signing is an operational promise: every configured
+	// key must be visible, not merely one valid pair. The extra pair uses the
+	// same algorithm here because this check compares complete key material;
+	// algorithm coverage is asserted separately by the RRSIG tests.
+	parallelKSK := newSignedFixture(t, dns.Fqdn(z.domain), 257).key
+	parallelZSK := newSignedFixture(t, dns.Fqdn(z.domain), 256).key
+	z.edit(func() { z.dnskeys = []dns.RR{z.ksk, z.zsk, parallelKSK, parallelZSK} })
+	res = z.v.checkDNSKEYVisible(z.domain, zs.KSK.ID, zs.ZSK.ID, localKSK, localZSK, parallelKSK, parallelZSK)
+	if res.Status != "pass" || !res.KSKFound || !res.ZSKFound {
+		t.Fatalf("all permanent keys must be visible: %+v", res)
+	}
+	z.edit(func() { z.dnskeys = []dns.RR{z.ksk, z.zsk, parallelKSK} })
+	res = z.v.checkDNSKEYVisible(z.domain, zs.KSK.ID, zs.ZSK.ID, localKSK, localZSK, parallelKSK, parallelZSK)
+	if res.Status != "partial" || !res.KSKFound || res.ZSKFound {
+		t.Fatalf("a missing parallel ZSK must be partial: %+v", res)
+	}
+
 	// ZSK missing from the served set → partial.
 	z.edit(func() { z.dnskeys = []dns.RR{z.ksk} })
 	res = z.v.checkDNSKEYVisible(z.domain, zs.KSK.ID, zs.ZSK.ID, localKSK, localZSK)

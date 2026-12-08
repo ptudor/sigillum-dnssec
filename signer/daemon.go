@@ -821,6 +821,7 @@ rolloverLoop:
 			"ZSK":       snap.rollover.CheckZSKRollover,
 			"KSK":       snap.rollover.CheckKSKRollover,
 			"algorithm": snap.rollover.CheckAlgorithmRollover,
+			"parallel":  snap.rollover.CheckParallelRollover,
 		} {
 			if err := check(domain); err != nil {
 				if fsutil.IsCommitted(err) {

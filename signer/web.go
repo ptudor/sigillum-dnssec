@@ -322,10 +322,16 @@ func dashboardHandler(w http.ResponseWriter, r *http.Request, cfg *config.Config
 	keyGen := signerpkg.NewKeyGenerator(cfg)
 	for domain, zone := range status.Zones {
 		if zone.KSK != nil {
-			ksk, err := keyGen.LoadPublicKey(domain, "ksk")
-			if err == nil {
-				dsRecords[domain] = signerpkg.FormatDSRecordsFromKey(domain, ksk)
+			var records []string
+			if ksk, err := keyGen.LoadPublicKey(domain, "ksk"); err == nil {
+				records = append(records, signerpkg.FormatDSRecordsFromKey(domain, ksk))
 			}
+			if zone.ParallelKSK != nil {
+				if ksk, err := keyGen.LoadPublicKeyByID(domain, "ksk", zone.ParallelKSK.ID); err == nil {
+					records = append(records, signerpkg.FormatDSRecordsFromKey(domain, ksk))
+				}
+			}
+			dsRecords[domain] = strings.Join(records, "\n\n")
 		}
 	}
 
@@ -405,10 +411,16 @@ func apiZoneHandler(w http.ResponseWriter, r *http.Request, cfg *config.Config, 
 	// Try to get DS records if KSK exists
 	if zoneState.KSK != nil {
 		keyGen := signerpkg.NewKeyGenerator(cfg)
-		ksk, err := keyGen.LoadPublicKey(domain, "ksk")
-		if err == nil {
-			response.DSRecords = signerpkg.FormatDSRecordsFromKey(domain, ksk)
+		var records []string
+		if ksk, err := keyGen.LoadPublicKey(domain, "ksk"); err == nil {
+			records = append(records, signerpkg.FormatDSRecordsFromKey(domain, ksk))
 		}
+		if zoneState.ParallelKSK != nil {
+			if ksk, err := keyGen.LoadPublicKeyByID(domain, "ksk", zoneState.ParallelKSK.ID); err == nil {
+				records = append(records, signerpkg.FormatDSRecordsFromKey(domain, ksk))
+			}
+		}
+		response.DSRecords = strings.Join(records, "\n\n")
 	}
 
 	if err := json.NewEncoder(w).Encode(response); err != nil {

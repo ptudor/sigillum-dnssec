@@ -139,3 +139,64 @@ func TestRDAYBLUEX007_BuildDSSetByPhase(t *testing.T) {
 		}
 	}
 }
+
+func TestBuildDSSet_PermanentParallelAndTargetedKSKRollover(t *testing.T) {
+	dir := t.TempDir()
+	cfg := dnssectest.Config(t, dir)
+	cfg.Registrar.DigestTypeVal = 2
+	if err := signerpkg.EnsureDir(cfg.KeysDir()); err != nil {
+		t.Fatal(err)
+	}
+	domain := "parallel.example"
+	kg := signerpkg.NewKeyGenerator(cfg)
+	ksk, err := kg.GenerateKSK(domain)
+	if err != nil {
+		t.Fatal(err)
+	}
+	zsk, err := kg.GenerateZSK(domain)
+	if err != nil {
+		t.Fatal(err)
+	}
+	state := statepkg.NewState(filepath.Join(dir, "state.json"))
+	state.SetZone(domain, &statepkg.ZoneState{Path: "/z", KSK: ksk, ZSK: zsk})
+	rm := signerpkg.NewRolloverManager(cfg, state)
+	if err := rm.EnableParallelSigning(domain, "MLDSA44"); err != nil {
+		t.Fatal(err)
+	}
+	zs := state.GetZone(domain)
+	primaryTag, parallelTag := zs.KSK.ID, zs.ParallelKSK.ID
+
+	tags := func() map[uint16]bool {
+		set, err := BuildDSSet(cfg, state, domain)
+		if err != nil {
+			t.Fatal(err)
+		}
+		out := map[uint16]bool{}
+		for _, ds := range set {
+			out[ds.KeyTag] = true
+		}
+		return out
+	}
+	if got := tags(); len(got) != 2 || !got[primaryTag] || !got[parallelTag] {
+		t.Fatalf("parallel steady-state DS set = %v, want primary %d and parallel %d", got, primaryTag, parallelTag)
+	}
+
+	if err := rm.StartKSKRolloverFor(domain, statepkg.KeySetParallel); err != nil {
+		t.Fatal(err)
+	}
+	newParallelTag := zs.ParallelKSK.ID
+	if got := tags(); len(got) != 3 || !got[primaryTag] || !got[parallelTag] || !got[newParallelTag] {
+		t.Fatalf("parallel KSK rollover DS set = %v, want primary plus old/new parallel tags", got)
+	}
+
+	// Once the operator explicitly starts parallel removal, reconciliation
+	// must become primary-only while both parallel keys still sign. Otherwise
+	// a retrying registrar push would resurrect the DS being retired.
+	state.Mutate(func() { zs.Rollover = nil })
+	if err := rm.BeginParallelDisable(domain); err != nil {
+		t.Fatal(err)
+	}
+	if got := tags(); len(got) != 1 || !got[primaryTag] {
+		t.Fatalf("parallel-disable desired DS set = %v, want only primary tag %d", got, primaryTag)
+	}
+}

@@ -6,9 +6,9 @@ number 18 (mnemonic `MLDSA44`).
 - The **validator** verifies it like any other algorithm and, for zones that
   use it, reports how each kind of resolver sees the zone.
 - The **signer** can generate, sign with, import and roll to and from it. It
-  is opt-in. ED25519 stays the default. Use ML-DSA-44 on a dedicated public
-  test zone now; do not replace a production zone's classical signing with it
-  alone.
+  can also keep a classical and ML-DSA-44 KSK/ZSK pair active permanently,
+  with complete signatures and independent rollover. It is opt-in. ED25519
+  stays the default.
 
 This page explains what that buys, what it costs, and how to use it. It
 describes the situation in December 2026; the standard and its deployment are
@@ -16,8 +16,10 @@ moving, so dated statements are marked as such.
 
 ## What should a production zone do today?
 
-Do not switch an existing production zone to ML-DSA-44 alone. Do start public
-testing now, and plan to add post-quantum signing alongside classical signing.
+Do not switch an existing production zone to ML-DSA-44 alone. Add ML-DSA-44
+alongside the existing classical pair where the TCP, storage and signing costs
+are acceptable. Start with a delegated test child, then use the same permanent
+parallel mode on production zones.
 
 ### December 2026 changed the urgency
 
@@ -46,18 +48,19 @@ real-time forgeries become practical.
 
 The practical response for this release is:
 
-1. Keep production zones on a widely validated classical algorithm unless
-   the consequences below are acceptable.
-2. Run a stable public ML-DSA-44 test zone now. A classically signed parent
-   can publish the test child's algorithm 18 DS, giving capable validators a
-   complete chain without requiring the registry to accept algorithm 18 for
-   the parent.
-3. Verify authoritative TCP service, registrar capabilities, monitoring,
-   signing time, and operational recovery before an emergency forces the
-   migration.
-4. Move production zones to permanent classical-plus-post-quantum signing when
-   that mode is available. Sigillum 1.3.0 supports both algorithms during a
-   rollover, but not as a permanent steady state.
+1. Enable permanent ED25519-plus-ML-DSA-44 signing. This preserves the
+   classical path current resolvers use while putting real post-quantum keys
+   and signatures on every authoritative RRset.
+2. Verify TCP service, transfer and reload time, storage, monitoring and
+   recovery on every authoritative server before publishing an algorithm 18
+   DS. The enable command prints the earliest cache-safe DS publication time.
+3. Publish the ML-DSA-44 DS wherever the parent accepts it. A classically
+   signed parent can publish an algorithm 18 DS for a delegated test child,
+   giving capable validators a complete public chain without requiring the
+   registry to accept algorithm 18 for the parent.
+4. Monitor the classical and post-quantum paths separately. A normal DNSSEC
+   verdict accepts either valid path; it does not make the two signatures an
+   AND-composed hybrid.
 
 ### Why ML-DSA-44-only remains a bad production default
 
@@ -76,10 +79,11 @@ costs:
 - **The parent has to accept the DS record.** Registries and registrars
   commonly accept only a list of algorithm numbers they know.
 
-A dedicated test child avoids putting primary names behind those tradeoffs
-while proving that the implementation works through a real DNS delegation.
-The signer's algorithm rollover remains the migration path for a production
-zone once a permanent dual-signing steady state is available.
+A dedicated test child proves the complete delegated path before a registrar
+is involved. Permanent parallel signing can also be enabled while its DS is
+unpublished: that proves public authoritative serving and interoperability,
+but not a post-quantum chain of trust. The classical DS continues to secure the
+zone in that state.
 
 ## Where the standard stands
 
@@ -109,27 +113,63 @@ server such as NSD needs no support: it serves the records as data.
 
 `MLDSA44` is an algorithm name like the others.
 
-A new zone takes the configured algorithm when it is added:
+A new ML-DSA-44-only test zone takes the configured algorithm when it is added:
 
 ```toml
 [dnssec]
 algorithm = "MLDSA44"
 ```
 
-An existing zone changes algorithm through the rollover, never by editing the
-configuration:
+For a production zone, keep its existing algorithm and add ML-DSA-44 as a
+permanent parallel pair:
+
+```sh
+sigillum-signer parallel enable example.com MLDSA44
+```
+
+The command stages and verifies a second KSK/ZSK pair transactionally, records
+it in persistent state and publishes a zone in which every authoritative RRset
+has both signatures. If either parallel private key later becomes unreadable,
+signing fails closed and the last complete signed zone stays in place.
+
+The command does not publish a DS. It prints the parallel DS and the earliest
+cache-safe publication time: first the dual-signed generation must be confirmed
+served, then every cache that may hold the preceding DNSKEY RRset or data
+signature must expire. `sigillum-signer ds example.com` and the dashboard show
+both permanent KSKs. Registrar automation retains both DS records thereafter.
+
+The two ZSKs roll automatically and independently, serialized through the
+same crash-safe pre-publication state machine. KSK rollover defaults to the
+primary pair; select the parallel pair explicitly:
+
+```sh
+sigillum-signer rollover start example.com --key-set parallel
+```
+
+To retire the parallel pair, remove its DS safely and wait out the parent DS
+TTL before removing its keys:
+
+```sh
+sigillum-signer parallel disable example.com
+```
+
+The command first captures the live parent DS TTL. With registrar automation
+it then installs the primary-only DS set and watches every parent server.
+Otherwise it tells the operator to remove every DS for the parallel algorithm
+and observes that change. Both algorithms keep signing until the DS is absent
+and one complete parent DS TTL has elapsed; the single-signed generation is
+then published and confirmed before the transition ends. `--force` skips the
+parent check and is dangerous.
+
+Changing the primary algorithm rather than adding a permanent path still uses
+the conservative RFC 6781 algorithm rollover:
 
 ```sh
 sigillum-signer rollover algorithm example.com MLDSA44
 ```
 
-The rollover is the same conservative sequence used between classical
-algorithms (RFC 6781 §4.1.4). The zone is signed with both algorithms; the new
-DS is added once the new keys and signatures are served and cached data
-without them has expired; the old DS is removed; the old keys are retired.
-`sigillum-signer status` says what the next step is and when. While both
-algorithms are in the zone every answer carries both signatures, and resolvers
-of both kinds can validate it.
+That temporary transition adds the new DS, removes the old DS and eventually
+retires the old keys. It is not the recommended production use of ML-DSA-44.
 
 Going back is the same command with a classical algorithm:
 
@@ -137,8 +177,8 @@ Going back is the same command with a classical algorithm:
 sigillum-signer rollover algorithm example.com ED25519
 ```
 
-`add` and `rollover algorithm` print a short notice when the algorithm is
-`MLDSA44`, repeating the three costs above.
+`add`, `parallel enable` and `rollover algorithm` print a short notice when the
+algorithm is `MLDSA44`, repeating the three costs above.
 
 ### Before you rely on it
 
@@ -150,8 +190,10 @@ sigillum-signer rollover algorithm example.com ED25519
    algorithm 18. The Dynadot integration sends the algorithm number as it is;
    whether Dynadot accepts 18 has not been tested. A refused DS is reported in
    status and never interrupts signing.
-3. **Resolvers.** Decide whether "unsigned at most resolvers" is acceptable
-   for this zone. The validator shows what each kind of resolver concludes.
+3. **Resolvers.** Parallel signing preserves the classical path, but a normal
+   validator accepts either valid algorithm. Decide whether monitoring both
+   paths is sufficient or whether your validating policy must require the
+   ML-DSA-44 path whenever the DS advertises it.
 
 ### Keys and files
 
@@ -181,10 +223,11 @@ two different signatures.
 
 ### What the signer does not do
 
-- **Sign with two algorithms permanently.** Outside an algorithm rollover a
-  zone has one algorithm. Keeping ED25519 and ML-DSA-44 side by side for years
-  is the cautious way to deploy a post-quantum algorithm, and it is a natural
-  next step for this signer, but it is not built.
+- **Turn DNSSEC's either-path rule into an AND-composed hybrid.** The signer
+  guarantees complete signatures for every active algorithm, but ordinary
+  validators may authenticate through either one. Requiring ML-DSA-44 when
+  its DS is advertised is a validator policy, not something the authoritative
+  signature format can force.
 - **Other parameter sets or modes.** Only ML-DSA-44 has an algorithm number.
 - **FIPS 140-3 module v1.0.0 builds.** The frozen module predates ML-DSA.
   Built against it, the signer reports an error for `MLDSA44`; the default
@@ -211,6 +254,14 @@ data is enough. During a move to a post-quantum algorithm that rule hides two
 faults that real resolvers turn into outages. So for every zone whose DS RRset
 names ML-DSA-44, the validator also checks each algorithm family on its own
 and reports the result beside the verdict.
+
+It also means parallel signing is compatibility-safe but not automatically a
+cryptographic AND. An attacker able to forge the classical algorithm can strip
+the ML-DSA-44 signatures and satisfy a validator that accepts any one path.
+Publishing both DS records is necessary for a post-quantum path; downgrade
+resistance additionally requires validator policy that rejects a missing or
+invalid ML-DSA-44 path once algorithm 18 is advertised. The ML-DSA DNSSEC
+draft calls out this downgrade explicitly in its security considerations.
 
 | Situation | Verdict | Warning |
 | --- | --- | --- |

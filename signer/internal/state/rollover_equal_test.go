@@ -45,4 +45,9 @@ func TestRolloverStateEqual(t *testing.T) {
 	if !rolloverStateEqual(a, &f) {
 		t.Fatal("equal instants must compare equal regardless of location")
 	}
+	g := *a
+	g.KeySet = KeySetParallel
+	if rolloverStateEqual(a, &g) {
+		t.Fatal("a rollover key-set change must be a change")
+	}
 }

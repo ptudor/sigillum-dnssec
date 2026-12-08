@@ -666,26 +666,53 @@ func (s *Signer) loadKeysForSigning(domain string, keyGen *KeyGenerator, zoneSta
 	keys.signingZSKs = append(keys.signingZSKs, zsk)
 	keys.signingZSKPs = append(keys.signingZSKPs, zskPriv)
 
+	// A permanent parallel pair lives in its tag-named slots so it cannot
+	// collide with the backward-compatible live primary pair. Both halves are
+	// mandatory: losing either private key fails this signing pass closed and
+	// leaves the previously published, fully dual-signed zone in place.
+	if zoneState.HasParallelSigning() {
+		parallelKSK, parallelKSKPriv, err := keyGen.LoadKeyPairByID(domain, "ksk", zoneState.ParallelKSK.ID)
+		if err != nil {
+			return nil, fmt.Errorf("loading permanent parallel KSK %d: %w", zoneState.ParallelKSK.ID, err)
+		}
+		parallelZSK, parallelZSKPriv, err := keyGen.LoadKeyPairByID(domain, "zsk", zoneState.ParallelZSK.ID)
+		if err != nil {
+			return nil, fmt.Errorf("loading permanent parallel ZSK %d: %w", zoneState.ParallelZSK.ID, err)
+		}
+		if got := AlgorithmName(parallelKSK.Algorithm); got != zoneState.ParallelKSK.Algorithm {
+			return nil, fmt.Errorf("parallel KSK %d uses %s on disk, state records %s", parallelKSK.KeyTag(), got, zoneState.ParallelKSK.Algorithm)
+		}
+		if got := AlgorithmName(parallelZSK.Algorithm); got != zoneState.ParallelZSK.Algorithm {
+			return nil, fmt.Errorf("parallel ZSK %d uses %s on disk, state records %s", parallelZSK.KeyTag(), got, zoneState.ParallelZSK.Algorithm)
+		}
+		keys.dnskeys = append(keys.dnskeys, parallelKSK, parallelZSK)
+		keys.signingKSKs = append(keys.signingKSKs, parallelKSK)
+		keys.signingKSKPs = append(keys.signingKSKPs, parallelKSKPriv)
+		keys.signingZSKs = append(keys.signingZSKs, parallelZSK)
+		keys.signingZSKPs = append(keys.signingZSKPs, parallelZSKPriv)
+	}
+
 	// Handle rollover scenarios
 	if zoneState.Rollover != nil {
+		r := zoneState.Rollover
+		keySet := r.RolloverKeySet()
 		switch {
-		case zoneState.Rollover.Type == "ksk" && (zoneState.Rollover.State == statepkg.KSKRolloverStateDSAddWait || zoneState.Rollover.State == statepkg.KSKRolloverStateDSPropagation):
+		case r.Type == "ksk" && (r.State == statepkg.KSKRolloverStateDSAddWait || r.State == statepkg.KSKRolloverStateDSPropagation):
 			// KSK rollover: load old KSK too, sign with both. FATAL on failure (R-003):
 			// during ds_add_wait the parent DS still references the old KSK, so publishing
 			// a DNSKEY RRset without it makes every resolver validating via the old DS go
 			// bogus. Failing keeps the previous good signed zone in place.
-			oldKSK, oldKSKPriv, err := keyGen.LoadKeyPairByID(domain, "ksk", zoneState.Rollover.OldKeyID)
+			oldKSK, oldKSKPriv, err := keyGen.LoadKeyPairByID(domain, "ksk", r.OldKeyID)
 			if err != nil {
-				return nil, fmt.Errorf("loading old KSK %d for rollover signing (if the rollover is complete and the old key is gone, run `sigillum-signer rollover complete %s`): %w", zoneState.Rollover.OldKeyID, domain, err)
+				return nil, fmt.Errorf("loading old %s KSK %d for rollover signing (if the rollover is complete and the old key is gone, run `sigillum-signer rollover complete %s`): %w", keySet, r.OldKeyID, domain, err)
 			}
 			keys.dnskeys = append(keys.dnskeys, oldKSK)
 			keys.signingKSKs = append(keys.signingKSKs, oldKSK)
 			keys.signingKSKPs = append(keys.signingKSKPs, oldKSKPriv)
 			slog.Info("[SIGN] KSK rollover: signing with both old and new KSK",
-				"old_key_id", zoneState.Rollover.OldKeyID,
-				"new_key_id", zoneState.Rollover.NewKeyID)
+				"key_set", keySet, "old_key_id", r.OldKeyID, "new_key_id", r.NewKeyID)
 
-		case zoneState.Rollover.Type == "zsk" && zoneState.Rollover.State == statepkg.ZSKRolloverStatePrePublish:
+		case r.Type == "zsk" && r.State == statepkg.ZSKRolloverStatePrePublish:
 			// ZSK pre-publish: publish BOTH old and new ZSK in the DNSKEY
 			// RRset, but continue signing every non-DNSKEY RRset with the OLD
 			// ZSK. The new ZSK is already in keys.dnskeys via the
@@ -701,35 +728,55 @@ func (s *Signer) loadKeysForSigning(domain string, keyGen *KeyGenerator, zoneSta
 			// yet) and emit a structurally-different signed zone than the
 			// one operators are expecting from the rollover state. Returning
 			// an error keeps the previously-emitted signed zone in place.
-			oldZSK, oldZSKPriv, err := keyGen.LoadKeyPairByID(domain, "zsk", zoneState.Rollover.OldKeyID)
-			if err != nil {
-				return nil, fmt.Errorf("loading old ZSK %d for pre-publish: %w", zoneState.Rollover.OldKeyID, err)
+			if keySet == statepkg.KeySetParallel {
+				// The parallel old key is still the state-named signer; publish
+				// the staged replacement without using it yet.
+				newZSK, err := keyGen.LoadPublicKeyByID(domain, "zsk", r.NewKeyID)
+				if err != nil {
+					return nil, fmt.Errorf("loading new parallel ZSK %d for pre-publish: %w", r.NewKeyID, err)
+				}
+				keys.dnskeys = append(keys.dnskeys, newZSK)
+			} else {
+				oldZSK, oldZSKPriv, err := keyGen.LoadKeyPairByID(domain, "zsk", r.OldKeyID)
+				if err != nil {
+					return nil, fmt.Errorf("loading old primary ZSK %d for pre-publish: %w", r.OldKeyID, err)
+				}
+				keys.dnskeys = append(keys.dnskeys, oldZSK)
+				// Replace only the primary new signer; a permanent parallel
+				// signer must continue signing throughout this rollover.
+				replaced := false
+				for i, current := range keys.signingZSKs {
+					if current.KeyTag() == zsk.KeyTag() {
+						keys.signingZSKs[i] = oldZSK
+						keys.signingZSKPs[i] = oldZSKPriv
+						replaced = true
+						break
+					}
+				}
+				if !replaced {
+					return nil, fmt.Errorf("internal key state: primary ZSK %d is not in the signing set", zsk.KeyTag())
+				}
 			}
-			keys.dnskeys = append(keys.dnskeys, oldZSK)
-			keys.signingZSKs = []*dns.DNSKEY{oldZSK}
-			keys.signingZSKPs = [][]byte{oldZSKPriv}
 			slog.Info("[SIGN] ZSK rollover pre-publish: publishing both, signing with old",
-				"old_key_id", zoneState.Rollover.OldKeyID,
-				"new_key_id", zoneState.Rollover.NewKeyID)
+				"key_set", keySet, "old_key_id", r.OldKeyID, "new_key_id", r.NewKeyID)
 
-		case zoneState.Rollover.Type == "zsk" && zoneState.Rollover.State == statepkg.ZSKRolloverStateSigning:
+		case r.Type == "zsk" && r.State == statepkg.ZSKRolloverStateSigning:
 			// ZSK signing phase: publish the old ZSK (only the public half is needed) while
 			// signing with the new one. FATAL on failure (R-003): dropping the old ZSK from
 			// the published RRset while resolvers still hold its cached RRSIGs is bogus.
-			oldZSK, err := keyGen.LoadPublicKeyByID(domain, "zsk", zoneState.Rollover.OldKeyID)
+			oldZSK, err := keyGen.LoadPublicKeyByID(domain, "zsk", r.OldKeyID)
 			if err != nil {
-				return nil, fmt.Errorf("loading old ZSK %d for publish during rollover (if the rollover is complete and the old key is gone, run `sigillum-signer rollover complete %s`): %w", zoneState.Rollover.OldKeyID, domain, err)
+				return nil, fmt.Errorf("loading old %s ZSK %d for publish during rollover (if the rollover is complete and the old key is gone, run `sigillum-signer rollover complete %s`): %w", keySet, r.OldKeyID, domain, err)
 			}
 			keys.dnskeys = append(keys.dnskeys, oldZSK)
 			slog.Info("[SIGN] ZSK rollover signing: publishing both, signing with new",
-				"old_key_id", zoneState.Rollover.OldKeyID,
-				"new_key_id", zoneState.Rollover.NewKeyID)
+				"key_set", keySet, "old_key_id", r.OldKeyID, "new_key_id", r.NewKeyID)
 
-		case zoneState.Rollover.Type == "algorithm" && zoneState.Rollover.State != statepkg.AlgoRolloverStateRetiring:
+		case r.Type == "algorithm" && r.State != statepkg.AlgoRolloverStateRetiring:
 			// Algorithm rollover: publish and sign with BOTH algorithms' keys. FATAL on
 			// failure (R-003): dropping an old-algorithm key mid-rollover leaves RRsets
 			// unsigned for a signaled algorithm, violating RFC 4035 §2.2 / RFC 6840 §5.11.
-			oldKSK, oldKSKPriv, err := keyGen.LoadKeyPairByID(domain, "ksk", zoneState.Rollover.OldKeyID)
+			oldKSK, oldKSKPriv, err := keyGen.LoadKeyPairByID(domain, "ksk", r.OldKeyID)
 			if err != nil {
 				return nil, fmt.Errorf("loading old-algorithm KSK %d for rollover (if the rollover is complete and the old key is gone, run `sigillum-signer rollover complete %s`): %w", zoneState.Rollover.OldKeyID, domain, err)
 			}
@@ -738,7 +785,7 @@ func (s *Signer) loadKeysForSigning(domain string, keyGen *KeyGenerator, zoneSta
 			keys.signingKSKPs = append(keys.signingKSKPs, oldKSKPriv)
 
 			// Load old ZSK using stored ID
-			oldZSK, oldZSKPriv, err := keyGen.LoadKeyPairByID(domain, "zsk", zoneState.Rollover.OldZSKID)
+			oldZSK, oldZSKPriv, err := keyGen.LoadKeyPairByID(domain, "zsk", r.OldZSKID)
 			if err != nil {
 				return nil, fmt.Errorf("loading old-algorithm ZSK %d for rollover (if the rollover is complete and the old key is gone, run `sigillum-signer rollover complete %s`): %w", zoneState.Rollover.OldZSKID, domain, err)
 			}
@@ -747,38 +794,46 @@ func (s *Signer) loadKeysForSigning(domain string, keyGen *KeyGenerator, zoneSta
 			keys.signingZSKPs = append(keys.signingZSKPs, oldZSKPriv)
 
 			slog.Info("[SIGN] Algorithm rollover: signing with both algorithms",
-				"old_algorithm", zoneState.Rollover.OldAlgorithm,
-				"new_algorithm", zoneState.Rollover.NewAlgorithm)
+				"old_algorithm", r.OldAlgorithm, "new_algorithm", r.NewAlgorithm)
 		}
 	}
 
 	if err := keys.validateConsistency(); err != nil {
 		return nil, fmt.Errorf("internal key state for %s: %w", domain, err)
 	}
-	if err := keys.validateAlgorithms(zoneState); err != nil {
+	if err := keys.validateAlgorithms(); err != nil {
 		return nil, fmt.Errorf("key algorithms for %s: %w", domain, err)
 	}
 	return keys, nil
 }
 
-// validateAlgorithms rejects a key set whose members use different algorithms
-// unless an explicit algorithm rollover is in progress (RA6X-001). Publishing
-// a DNSKEY RRset that advertises an algorithm no key of the right role signs
-// with produces an algorithm-incomplete zone (RFC 6840 §5.11); only the
-// dedicated `rollover algorithm` flow may introduce a second algorithm, and it
-// signs everything with both.
-func (k *signingKeys) validateAlgorithms(zoneState *statepkg.ZoneState) error {
-	if zoneState.Rollover != nil && zoneState.Rollover.Type == "algorithm" {
-		return nil
-	}
+// validateAlgorithms requires every algorithm advertised by the DNSKEY RRset
+// to have both roles and to sign the corresponding RRsets. This covers a
+// permanent parallel pair and temporary algorithm rollovers without granting
+// either a blanket mixed-algorithm exception (RFC 6840 §5.11).
+func (k *signingKeys) validateAlgorithms() error {
 	if len(k.dnskeys) == 0 {
 		return nil
 	}
-	alg := k.dnskeys[0].Algorithm
-	for _, dk := range k.dnskeys[1:] {
-		if dk.Algorithm != alg {
-			return fmt.Errorf("live keys use different algorithms (%s key tag %d, %s key tag %d) with no algorithm rollover in progress; refusing to publish an algorithm-incomplete zone — use `sigillum-signer rollover algorithm` to change algorithms",
-				AlgorithmName(alg), k.dnskeys[0].KeyTag(), AlgorithmName(dk.Algorithm), dk.KeyTag())
+	const roleKSK, roleZSK = 1, 2
+	advertised := make(map[uint8]int)
+	for _, dk := range k.dnskeys {
+		if dk.Flags == 257 {
+			advertised[dk.Algorithm] |= roleKSK
+		} else if dk.Flags == 256 {
+			advertised[dk.Algorithm] |= roleZSK
+		}
+	}
+	signing := make(map[uint8]int)
+	for _, dk := range k.signingKSKs {
+		signing[dk.Algorithm] |= roleKSK
+	}
+	for _, dk := range k.signingZSKs {
+		signing[dk.Algorithm] |= roleZSK
+	}
+	for alg, roles := range advertised {
+		if roles != roleKSK|roleZSK || signing[alg] != roleKSK|roleZSK {
+			return fmt.Errorf("live keys use different algorithms but do not form complete signing pairs: algorithm %s advertises roles %d and signs roles %d; every advertised algorithm requires both a KSK and ZSK signer (RFC 6840 §5.11)", AlgorithmName(alg), roles, signing[alg])
 		}
 	}
 	return nil
@@ -795,7 +850,7 @@ func expectedLiveKeyTags(zoneState *statepkg.ZoneState) (ksk, zsk uint16, err er
 	}
 	ksk = zoneState.KSK.ID
 	zsk = zoneState.ZSK.ID
-	if r := zoneState.Rollover; r != nil && r.Type == "zsk" && r.State == statepkg.ZSKRolloverStatePrePublish {
+	if r := zoneState.Rollover; r != nil && r.Type == "zsk" && r.RolloverKeySet() == statepkg.KeySetPrimary && r.State == statepkg.ZSKRolloverStatePrePublish {
 		zsk = r.NewKeyID
 	}
 	return ksk, zsk, nil
@@ -2238,12 +2293,21 @@ func (s *Signer) checkRolloverWarnings(domain string, zoneState *statepkg.ZoneSt
 	if zoneState.KSK != nil && now.After(zoneState.KSK.RolloverDue) {
 		zoneState.AddWarning("KSK rollover due - run 'sigillum-signer rollover start " + domain + "'")
 	}
+	if zoneState.ParallelKSK != nil && now.After(zoneState.ParallelKSK.RolloverDue) {
+		zoneState.AddWarning("parallel KSK rollover due - run 'sigillum-signer rollover start " + domain + " --key-set parallel'")
+	}
 
 	// Check ZSK rollover (this is automatic, but warn if close)
 	if zoneState.ZSK != nil {
 		daysUntilExpiry := zoneState.ZSK.Expires.Sub(now).Hours() / 24
 		if daysUntilExpiry < 14 && daysUntilExpiry > 0 {
 			zoneState.AddWarning(fmt.Sprintf("ZSK expires in %.0f days (will auto-rollover)", daysUntilExpiry))
+		}
+	}
+	if zoneState.ParallelZSK != nil {
+		daysUntilExpiry := zoneState.ParallelZSK.Expires.Sub(now).Hours() / 24
+		if daysUntilExpiry < 14 && daysUntilExpiry > 0 {
+			zoneState.AddWarning(fmt.Sprintf("parallel ZSK expires in %.0f days (will auto-rollover)", daysUntilExpiry))
 		}
 	}
 }

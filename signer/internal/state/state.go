@@ -101,15 +101,22 @@ type ZoneState struct {
 	// signatures (RA6X-027): raised on every confirmation to
 	// confirmation time + the previous generation's TTL, never lowered, so a
 	// TTL decrease before a rollover cannot shorten the safety wait.
-	ServedDNSKEYTTL    uint32         `json:"served_dnskey_ttl,omitempty"`
-	ServedMaxRRSIGTTL  uint32         `json:"served_max_rrsig_ttl,omitempty"`
-	DNSKEYCacheHorizon time.Time      `json:"dnskey_cache_horizon,omitempty"`
-	RRSIGCacheHorizon  time.Time      `json:"rrsig_cache_horizon,omitempty"`
-	KSK                *KeyState      `json:"ksk,omitempty"`
-	ZSK                *KeyState      `json:"zsk,omitempty"`
-	Rollover           *RolloverState `json:"rollover,omitempty"`
-	Warnings           []string       `json:"warnings,omitempty"`
-	Errors             []string       `json:"errors,omitempty"`
+	ServedDNSKEYTTL    uint32    `json:"served_dnskey_ttl,omitempty"`
+	ServedMaxRRSIGTTL  uint32    `json:"served_max_rrsig_ttl,omitempty"`
+	DNSKEYCacheHorizon time.Time `json:"dnskey_cache_horizon,omitempty"`
+	RRSIGCacheHorizon  time.Time `json:"rrsig_cache_horizon,omitempty"`
+	KSK                *KeyState `json:"ksk,omitempty"`
+	ZSK                *KeyState `json:"zsk,omitempty"`
+	// ParallelKSK/ParallelZSK are an optional second, permanent algorithm
+	// pair. Unlike the temporary old keys named by Rollover, both keys are
+	// part of the zone's steady-state DNSKEY RRset and sign every generation.
+	// They live in their immutable tag-named slots; the legacy live ksk/zsk
+	// slots remain the primary pair for backward compatibility.
+	ParallelKSK *KeyState      `json:"parallel_ksk,omitempty"`
+	ParallelZSK *KeyState      `json:"parallel_zsk,omitempty"`
+	Rollover    *RolloverState `json:"rollover,omitempty"`
+	Warnings    []string       `json:"warnings,omitempty"`
+	Errors      []string       `json:"errors,omitempty"`
 	// ForceResign is set whenever a rollover transition changes which keys
 	// must be published or used for signing, and cleared on the next
 	// successful sign. It replaces the old "re-sign every cycle while a
@@ -129,6 +136,8 @@ func (z *ZoneState) Clone() *ZoneState {
 	c := *z
 	c.KSK = z.KSK.clone()
 	c.ZSK = z.ZSK.clone()
+	c.ParallelKSK = z.ParallelKSK.clone()
+	c.ParallelZSK = z.ParallelZSK.clone()
 	if z.Rollover != nil {
 		r := *z.Rollover
 		c.Rollover = &r
@@ -152,6 +161,61 @@ type KeyState struct {
 	RolloverDue time.Time `json:"rollover_due,omitempty"`
 }
 
+const (
+	// KeySetPrimary is the live, backward-compatible KSK/ZSK pair. The empty
+	// string is accepted as the same value in persisted rollover records.
+	KeySetPrimary  = "primary"
+	KeySetParallel = "parallel"
+)
+
+// RolloverKeySet normalizes the backward-compatible empty key-set value.
+func (r *RolloverState) RolloverKeySet() string {
+	if r == nil || r.KeySet == "" {
+		return KeySetPrimary
+	}
+	return r.KeySet
+}
+
+// KSKForSet returns the current KSK in a permanent key set.
+func (z *ZoneState) KSKForSet(keySet string) *KeyState {
+	if keySet == KeySetParallel {
+		return z.ParallelKSK
+	}
+	return z.KSK
+}
+
+// ZSKForSet returns the current ZSK in a permanent key set.
+func (z *ZoneState) ZSKForSet(keySet string) *KeyState {
+	if keySet == KeySetParallel {
+		return z.ParallelZSK
+	}
+	return z.ZSK
+}
+
+// SetKSKForSet replaces the current KSK in a permanent key set.
+func (z *ZoneState) SetKSKForSet(keySet string, key *KeyState) {
+	if keySet == KeySetParallel {
+		z.ParallelKSK = key
+		return
+	}
+	z.KSK = key
+}
+
+// SetZSKForSet replaces the current ZSK in a permanent key set.
+func (z *ZoneState) SetZSKForSet(keySet string, key *KeyState) {
+	if keySet == KeySetParallel {
+		z.ParallelZSK = key
+		return
+	}
+	z.ZSK = key
+}
+
+// HasParallelSigning reports whether a complete permanent second pair is
+// configured. Persisted half-pairs are rejected by state validation.
+func (z *ZoneState) HasParallelSigning() bool {
+	return z != nil && z.ParallelKSK != nil && z.ParallelZSK != nil
+}
+
 // clone returns a copy of the key state (nil-safe).
 func (k *KeyState) clone() *KeyState {
 	if k == nil {
@@ -163,7 +227,11 @@ func (k *KeyState) clone() *KeyState {
 
 // RolloverState represents an in-progress key rollover
 type RolloverState struct {
-	Type         string    `json:"type"`                    // "ksk", "zsk", or "algorithm"
+	Type string `json:"type"` // "ksk", "zsk", "algorithm", or "parallel"
+	// KeySet identifies which permanent pair an ordinary KSK/ZSK rollover
+	// targets. Empty and "primary" both mean the legacy KSK/ZSK fields so old
+	// state remains valid; "parallel" targets ParallelKSK/ParallelZSK.
+	KeySet       string    `json:"key_set,omitempty"`
 	State        string    `json:"state"`                   // State machine state
 	OldKeyID     uint16    `json:"old_key_id"`              // Old KSK ID (or only key for KSK/ZSK rollover)
 	NewKeyID     uint16    `json:"new_key_id"`              // New KSK ID
@@ -274,6 +342,16 @@ const (
 	ZSKRolloverStatePrePublish = "pre_publish" // New ZSK published, old still signing
 	ZSKRolloverStateSigning    = "signing"     // New ZSK signing, old still published
 	ZSKRolloverStateRetired    = "retired"     // Old ZSK removed
+)
+
+// Permanent parallel-signing removal states. The first state removes the
+// parallel DS and waits until every parent server reports it absent. Both key
+// pairs then keep signing for one parent DS TTL; the final state drops the
+// parallel keys and waits for that generation to be confirmed served.
+const (
+	ParallelRolloverStateDSRemoval  = "parallel_ds_removal_wait"
+	ParallelRolloverStateDSGoneWait = "parallel_ds_gone_wait"
+	ParallelRolloverStateRetiring   = "parallel_retiring"
 )
 
 // KSK rollover states (semi-automatic). There is no ds_remove_wait phase: once
@@ -428,6 +506,29 @@ func validateZoneEntry(name string, z *ZoneState) error {
 	if err := validateKeyState("zsk", z.ZSK); err != nil {
 		return fmt.Errorf("zone %q: %w", name, err)
 	}
+	if err := validateKeyState("parallel ksk", z.ParallelKSK); err != nil {
+		return fmt.Errorf("zone %q: %w", name, err)
+	}
+	if err := validateKeyState("parallel zsk", z.ParallelZSK); err != nil {
+		return fmt.Errorf("zone %q: %w", name, err)
+	}
+	if (z.ParallelKSK == nil) != (z.ParallelZSK == nil) {
+		return fmt.Errorf("zone %q: permanent parallel signing requires both a parallel KSK and ZSK", name)
+	}
+	if z.ParallelKSK != nil {
+		if z.KSK == nil || z.ZSK == nil {
+			return fmt.Errorf("zone %q: parallel keys exist without a complete primary KSK/ZSK pair", name)
+		}
+		if z.ParallelKSK.Algorithm != z.ParallelZSK.Algorithm {
+			return fmt.Errorf("zone %q: parallel KSK and ZSK use different algorithms (%q and %q)", name, z.ParallelKSK.Algorithm, z.ParallelZSK.Algorithm)
+		}
+		if z.KSK.Algorithm != z.ZSK.Algorithm {
+			return fmt.Errorf("zone %q: primary KSK and ZSK use different algorithms (%q and %q)", name, z.KSK.Algorithm, z.ZSK.Algorithm)
+		}
+		if z.ParallelKSK.Algorithm == z.KSK.Algorithm {
+			return fmt.Errorf("zone %q: parallel and primary key pairs both use %q; parallel signing requires distinct algorithms", name, z.KSK.Algorithm)
+		}
+	}
 	if z.Rollover != nil {
 		if err := validateRolloverState(z); err != nil {
 			return fmt.Errorf("zone %q: %w", name, err)
@@ -456,6 +557,18 @@ func validateKeyState(role string, k *KeyState) error {
 // the new key. Anything else is ambiguous and must not be signed through.
 func validateRolloverState(z *ZoneState) error {
 	r := z.Rollover
+	keySet := r.RolloverKeySet()
+	if keySet != KeySetPrimary && keySet != KeySetParallel {
+		return fmt.Errorf("rollover targets unknown key set %q", r.KeySet)
+	}
+	if r.Type == "algorithm" && keySet != KeySetPrimary {
+		return fmt.Errorf("algorithm rollover cannot target key set %q", r.KeySet)
+	}
+	if r.Type == "parallel" && keySet != KeySetParallel {
+		return fmt.Errorf("parallel-signing removal must target key set %q", KeySetParallel)
+	}
+	targetKSK := z.KSKForSet(keySet)
+	targetZSK := z.ZSKForSet(keySet)
 	// A persisted parent DS TTL above the 31-bit DNS TTL range cannot have
 	// been observed or configured: it is a wrapped or corrupt value and must
 	// not shorten (or absurdly lengthen) a retirement wait (RDAYBLUEX-024).
@@ -470,31 +583,31 @@ func validateRolloverState(z *ZoneState) error {
 		if r.OldKeyID == r.NewKeyID {
 			return fmt.Errorf("ksk rollover names the same key %d as old and new", r.OldKeyID)
 		}
-		if z.KSK == nil {
-			return fmt.Errorf("ksk rollover recorded but the zone has no KSK")
+		if targetKSK == nil {
+			return fmt.Errorf("ksk rollover recorded but the zone has no %s KSK", keySet)
 		}
-		if z.KSK.ID != r.NewKeyID {
-			return fmt.Errorf("ksk rollover: live KSK %d is neither the new key %d the rollover expects", z.KSK.ID, r.NewKeyID)
+		if targetKSK.ID != r.NewKeyID {
+			return fmt.Errorf("ksk rollover: current %s KSK %d is not the new key %d the rollover expects", keySet, targetKSK.ID, r.NewKeyID)
 		}
 	case r.Type == "zsk" && r.State == ZSKRolloverStatePrePublish:
 		if r.OldKeyID == r.NewKeyID {
 			return fmt.Errorf("zsk rollover names the same key %d as old and new", r.OldKeyID)
 		}
-		if z.ZSK == nil {
-			return fmt.Errorf("zsk rollover recorded but the zone has no ZSK")
+		if targetZSK == nil {
+			return fmt.Errorf("zsk rollover recorded but the zone has no %s ZSK", keySet)
 		}
-		if z.ZSK.ID != r.OldKeyID {
-			return fmt.Errorf("zsk pre_publish: live ZSK %d is not the old key %d still expected to sign", z.ZSK.ID, r.OldKeyID)
+		if targetZSK.ID != r.OldKeyID {
+			return fmt.Errorf("zsk pre_publish: current %s ZSK %d is not the old key %d still expected to sign", keySet, targetZSK.ID, r.OldKeyID)
 		}
 	case r.Type == "zsk" && r.State == ZSKRolloverStateSigning:
 		if r.OldKeyID == r.NewKeyID {
 			return fmt.Errorf("zsk rollover names the same key %d as old and new", r.OldKeyID)
 		}
-		if z.ZSK == nil {
-			return fmt.Errorf("zsk rollover recorded but the zone has no ZSK")
+		if targetZSK == nil {
+			return fmt.Errorf("zsk rollover recorded but the zone has no %s ZSK", keySet)
 		}
-		if z.ZSK.ID != r.NewKeyID {
-			return fmt.Errorf("zsk signing: live ZSK %d is not the new key %d expected to sign", z.ZSK.ID, r.NewKeyID)
+		if targetZSK.ID != r.NewKeyID {
+			return fmt.Errorf("zsk signing: current %s ZSK %d is not the new key %d expected to sign", keySet, targetZSK.ID, r.NewKeyID)
 		}
 	case r.Type == "algorithm" && (r.State == AlgoRolloverStateDSAddWait || r.State == AlgoRolloverStateDSPropagation || r.State == AlgoRolloverStateOldDSRemoval || r.State == AlgoRolloverStateRetiring):
 		if r.OldKeyID == r.NewKeyID || r.OldZSKID == r.NewZSKID {
@@ -508,6 +621,20 @@ func validateRolloverState(z *ZoneState) error {
 		}
 		if z.KSK.ID != r.NewKeyID || z.ZSK.ID != r.NewZSKID {
 			return fmt.Errorf("algorithm rollover: live keys (ksk %d, zsk %d) are not the new keys (ksk %d, zsk %d)", z.KSK.ID, z.ZSK.ID, r.NewKeyID, r.NewZSKID)
+		}
+	case r.Type == "parallel" && (r.State == ParallelRolloverStateDSRemoval || r.State == ParallelRolloverStateDSGoneWait):
+		if z.ParallelKSK == nil || z.ParallelZSK == nil {
+			return fmt.Errorf("parallel-signing removal wait requires the parallel KSK/ZSK pair to remain active")
+		}
+		if z.ParallelKSK.ID != r.OldKeyID || z.ParallelZSK.ID != r.OldZSKID {
+			return fmt.Errorf("parallel-signing removal names keys (ksk %d, zsk %d), but state has (ksk %d, zsk %d)", r.OldKeyID, r.OldZSKID, z.ParallelKSK.ID, z.ParallelZSK.ID)
+		}
+		if r.OldAlgorithm == "" || r.OldAlgorithm != z.ParallelKSK.Algorithm {
+			return fmt.Errorf("parallel-signing removal has invalid old algorithm %q", r.OldAlgorithm)
+		}
+	case r.Type == "parallel" && r.State == ParallelRolloverStateRetiring:
+		if z.ParallelKSK != nil || z.ParallelZSK != nil {
+			return fmt.Errorf("parallel-signing retiring state still has parallel keys active")
 		}
 	default:
 		return fmt.Errorf("unsupported rollover type/state %q/%q (no defined signing behaviour; refusing to guess)", r.Type, r.State)
@@ -818,6 +945,7 @@ func rolloverStateEqual(a, b *RolloverState) bool {
 		return a == b
 	}
 	return a.Type == b.Type && a.State == b.State &&
+		a.KeySet == b.KeySet &&
 		a.OldKeyID == b.OldKeyID && a.NewKeyID == b.NewKeyID && a.OldZSKID == b.OldZSKID && a.NewZSKID == b.NewZSKID &&
 		a.OldAlgorithm == b.OldAlgorithm && a.NewAlgorithm == b.NewAlgorithm &&
 		a.Started.Equal(b.Started) && a.PhaseStarted.Equal(b.PhaseStarted) && a.PhaseFirstSigned.Equal(b.PhaseFirstSigned) &&
@@ -827,11 +955,14 @@ func rolloverStateEqual(a, b *RolloverState) bool {
 }
 
 func keysRolloverEqual(a, b *ZoneState) bool {
-	return keyStateEqual(a.KSK, b.KSK) && keyStateEqual(a.ZSK, b.ZSK) && rolloverStateEqual(a.Rollover, b.Rollover)
+	return keyStateEqual(a.KSK, b.KSK) && keyStateEqual(a.ZSK, b.ZSK) &&
+		keyStateEqual(a.ParallelKSK, b.ParallelKSK) && keyStateEqual(a.ParallelZSK, b.ParallelZSK) &&
+		rolloverStateEqual(a.Rollover, b.Rollover)
 }
 
 func copyKeysRollover(dst, src *ZoneState) {
 	dst.KSK, dst.ZSK = src.KSK.clone(), src.ZSK.clone()
+	dst.ParallelKSK, dst.ParallelZSK = src.ParallelKSK.clone(), src.ParallelZSK.clone()
 	dst.Rollover = nil
 	if src.Rollover != nil {
 		r := *src.Rollover
@@ -1102,6 +1233,8 @@ func (r *RolloverState) NeedsOperator() bool {
 		// signatures have propagated (RM51X-001); until then the phase waits
 		// on the automatic horizon, not on the operator.
 		return r.NewKeysPropagatedBy(time.Now())
+	case ParallelRolloverStateDSRemoval:
+		return r.DSRemovalPushedAt.IsZero()
 	}
 	return false
 }

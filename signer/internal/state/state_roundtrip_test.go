@@ -25,9 +25,11 @@ func TestStateSchemaRoundTrip(t *testing.T) {
 		SignaturesExp:   now.Add(14 * 24 * time.Hour),
 		KSK:             &KeyState{ID: 111, Algorithm: "ED25519", Created: now, Expires: now.Add(5 * 365 * 24 * time.Hour)},
 		ZSK:             &KeyState{ID: 222, Algorithm: "ED25519", Created: now, Expires: now.Add(90 * 24 * time.Hour)},
+		ParallelKSK:     &KeyState{ID: 333, Algorithm: "MLDSA44", Created: now, Expires: now.Add(5 * 365 * 24 * time.Hour)},
+		ParallelZSK:     &KeyState{ID: 444, Algorithm: "MLDSA44", Created: now, Expires: now.Add(90 * 24 * time.Hour)},
 		Rollover: &RolloverState{
-			Type: "zsk", State: ZSKRolloverStatePrePublish,
-			OldKeyID: 222, NewKeyID: 333,
+			Type: "zsk", KeySet: KeySetParallel, State: ZSKRolloverStatePrePublish,
+			OldKeyID: 444, NewKeyID: 555,
 			Started: now, PhaseStarted: now.Add(time.Minute), Action: "next step",
 		},
 		Warnings:    []string{"w1"},
@@ -60,8 +62,11 @@ func TestStateSchemaRoundTrip(t *testing.T) {
 	if got.KSK == nil || got.KSK.ID != 111 || got.ZSK == nil || got.ZSK.ID != 222 {
 		t.Errorf("keys not preserved: %+v / %+v", got.KSK, got.ZSK)
 	}
+	if got.ParallelKSK == nil || got.ParallelKSK.ID != 333 || got.ParallelZSK == nil || got.ParallelZSK.ID != 444 {
+		t.Errorf("parallel keys not preserved: %+v / %+v", got.ParallelKSK, got.ParallelZSK)
+	}
 	if got.Rollover == nil || got.Rollover.State != ZSKRolloverStatePrePublish ||
-		!got.Rollover.PhaseStarted.Equal(zs.Rollover.PhaseStarted) {
+		got.Rollover.RolloverKeySet() != KeySetParallel || !got.Rollover.PhaseStarted.Equal(zs.Rollover.PhaseStarted) {
 		t.Errorf("rollover (incl. phase_started) not preserved: %+v", got.Rollover)
 	}
 	if len(got.Warnings) != 1 || len(got.Errors) != 1 {

@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"log/slog"
 	"net"
+	"sort"
 	"strings"
 	"time"
 
@@ -60,9 +61,9 @@ type DNSKEYCheckResult struct {
 
 // RRSIGCheckResult holds the result of verifying the SOA and DNSKEY
 // signatures served by the authoritative nameserver. SOASigned and
-// DNSKEYSigned are true only for a signature that cryptographically verifies
-// over the served RRset under an expected key and is inside its validity
-// window (RA6X-032).
+// DNSKEYSigned mean at least one expected algorithm verifies inside its
+// validity window; Status is "pass" only when every configured algorithm does
+// so for both RRsets (RA6X-032).
 type RRSIGCheckResult struct {
 	Status       string `json:"status"`
 	SOASigned    bool   `json:"soa_signed"`
@@ -184,8 +185,10 @@ func (v *Validator) ValidateZone(domain string) *ValidationResult {
 	// Load the actual local key material: DS comparison and served-key
 	// checks bind to complete keys, never to 16-bit tags alone (RA6X-032).
 	var localKSK, localZSK *dns.DNSKEY
+	var parallelKSK, parallelZSK *dns.DNSKEY
 	var localKSKTag uint16
 	var localZSKTag uint16
+	var keyLoadProblems []string
 
 	keyGen := signerpkg.NewKeyGenerator(v.cfg)
 	if zoneState.KSK != nil {
@@ -193,6 +196,7 @@ func (v *Validator) ValidateZone(domain string) *ValidationResult {
 		ksk, err := keyGen.LoadPublicKey(domain, "ksk")
 		if err != nil {
 			slog.Debug("[VALIDATE] Failed to load KSK", "domain", domain, "error", err)
+			keyLoadProblems = append(keyLoadProblems, fmt.Sprintf("primary KSK %d: %v", zoneState.KSK.ID, err))
 		} else {
 			localKSK = ksk
 		}
@@ -202,8 +206,27 @@ func (v *Validator) ValidateZone(domain string) *ValidationResult {
 		zsk, err := keyGen.LoadPublicKey(domain, "zsk")
 		if err != nil {
 			slog.Debug("[VALIDATE] Failed to load ZSK", "domain", domain, "error", err)
+			keyLoadProblems = append(keyLoadProblems, fmt.Sprintf("primary ZSK %d: %v", zoneState.ZSK.ID, err))
 		} else {
 			localZSK = zsk
+		}
+	}
+	if zoneState.ParallelKSK != nil {
+		key, err := keyGen.LoadPublicKeyByID(domain, "ksk", zoneState.ParallelKSK.ID)
+		if err != nil {
+			slog.Debug("[VALIDATE] Failed to load permanent parallel KSK", "domain", domain, "key_id", zoneState.ParallelKSK.ID, "error", err)
+			keyLoadProblems = append(keyLoadProblems, fmt.Sprintf("parallel KSK %d: %v", zoneState.ParallelKSK.ID, err))
+		} else {
+			parallelKSK = key
+		}
+	}
+	if zoneState.ParallelZSK != nil {
+		key, err := keyGen.LoadPublicKeyByID(domain, "zsk", zoneState.ParallelZSK.ID)
+		if err != nil {
+			slog.Debug("[VALIDATE] Failed to load permanent parallel ZSK", "domain", domain, "key_id", zoneState.ParallelZSK.ID, "error", err)
+			keyLoadProblems = append(keyLoadProblems, fmt.Sprintf("parallel ZSK %d: %v", zoneState.ParallelZSK.ID, err))
+		} else {
+			parallelZSK = key
 		}
 	}
 
@@ -215,11 +238,17 @@ func (v *Validator) ValidateZone(domain string) *ValidationResult {
 	if localKSK != nil {
 		acceptableKSKs = append(acceptableKSKs, localKSK)
 	}
-	if r := zoneState.Rollover; r != nil && (r.Type == "ksk" || r.Type == "algorithm") && r.OldKeyID != 0 {
+	if parallelKSK != nil {
+		acceptableKSKs = append(acceptableKSKs, parallelKSK)
+	}
+	if r := zoneState.Rollover; r != nil && r.OldKeyID != 0 &&
+		((r.Type == "ksk" && (r.State == statepkg.KSKRolloverStateDSAddWait || r.State == statepkg.KSKRolloverStateDSPropagation)) ||
+			(r.Type == "algorithm" && r.State != statepkg.AlgoRolloverStateRetiring)) {
 		if oldKSK, err := keyGen.LoadPublicKeyByID(domain, "ksk", r.OldKeyID); err == nil && oldKSK != nil {
 			acceptableKSKs = append(acceptableKSKs, oldKSK)
 		} else if err != nil {
 			slog.Debug("[VALIDATE] Failed to load old KSK during rollover", "domain", domain, "old_key_id", r.OldKeyID, "error", err)
+			keyLoadProblems = append(keyLoadProblems, fmt.Sprintf("old rollover KSK %d: %v", r.OldKeyID, err))
 		}
 	}
 	// R-047: the zone has a KSK in state but no usable public key could be loaded
@@ -235,20 +264,41 @@ func (v *Validator) ValidateZone(domain string) *ValidationResult {
 	if localZSK != nil {
 		signingZSKs = append(signingZSKs, localZSK)
 	}
+	if parallelZSK != nil {
+		signingZSKs = append(signingZSKs, parallelZSK)
+	}
+	visibleZSKs := append([]*dns.DNSKEY(nil), signingZSKs...)
 	if r := zoneState.Rollover; r != nil {
 		var oldZSKID uint16
 		switch r.Type {
 		case "zsk":
 			oldZSKID = r.OldKeyID
 		case "algorithm":
-			oldZSKID = r.OldZSKID
+			if r.State != statepkg.AlgoRolloverStateRetiring {
+				oldZSKID = r.OldZSKID
+			}
 		}
 		if oldZSKID != 0 {
 			if oldZSK, err := keyGen.LoadPublicKeyByID(domain, "zsk", oldZSKID); err == nil && oldZSK != nil {
 				signingZSKs = append(signingZSKs, oldZSK)
+				visibleZSKs = append(visibleZSKs, oldZSK)
+			} else if err != nil {
+				slog.Debug("[VALIDATE] Failed to load old ZSK during rollover", "domain", domain, "old_key_id", oldZSKID, "error", err)
+				keyLoadProblems = append(keyLoadProblems, fmt.Sprintf("old rollover ZSK %d: %v", oldZSKID, err))
+			}
+		}
+		// A parallel ZSK pre-publication keeps the old parallel key in state;
+		// load the staged new public key explicitly so visibility requires both.
+		if r.Type == "zsk" && r.RolloverKeySet() == statepkg.KeySetParallel && r.State == statepkg.ZSKRolloverStatePrePublish {
+			if newZSK, err := keyGen.LoadPublicKeyByID(domain, "zsk", r.NewKeyID); err == nil && newZSK != nil {
+				visibleZSKs = append(visibleZSKs, newZSK)
+			} else if err != nil {
+				slog.Debug("[VALIDATE] Failed to load pre-published parallel ZSK", "domain", domain, "new_key_id", r.NewKeyID, "error", err)
+				keyLoadProblems = append(keyLoadProblems, fmt.Sprintf("new pre-published parallel ZSK %d: %v", r.NewKeyID, err))
 			}
 		}
 	}
+	visibleKSKs := append([]*dns.DNSKEY(nil), signingKSKs...)
 
 	// Run checks. The serial the world should see is the published one
 	// (differs from the unsigned serial under serial_policy = "epoch").
@@ -257,7 +307,16 @@ func (v *Validator) ValidateZone(domain string) *ValidationResult {
 		localSerial = zoneState.PublishedSerial
 	}
 	result.DSCheck = v.CheckDSAtParent(domain, acceptableKSKs, kskUnloadable)
-	result.DNSKEYCheck = v.checkDNSKEYVisible(domain, localKSKTag, localZSKTag, localKSK, localZSK)
+	visibleKeys := append(visibleKSKs, visibleZSKs...)
+	result.DNSKEYCheck = v.checkDNSKEYVisible(domain, localKSKTag, localZSKTag, nil, nil, visibleKeys...)
+	if len(keyLoadProblems) > 0 && result.DNSKEYCheck.Status != "error" {
+		if len(visibleKSKs) == 0 || len(visibleZSKs) == 0 {
+			result.DNSKEYCheck.Status = "fail"
+		} else {
+			result.DNSKEYCheck.Status = "partial"
+		}
+		result.DNSKEYCheck.Details = "configured DNSSEC key material could not be loaded locally: " + strings.Join(keyLoadProblems, "; ")
+	}
 	result.RRSIGCheck = v.checkRRSIGPresent(domain, localKSKTag, localZSKTag, signingKSKs, signingZSKs)
 	result.SOACheck = v.checkSOASerial(domain, localSerial)
 
@@ -423,8 +482,19 @@ func evaluateDSMatch(result DSCheckResult, dsRecords []*dns.DS, acceptableKSKs [
 }
 
 // checkDNSKEYVisible queries the zone's authoritative NS for DNSKEY records.
-func (v *Validator) checkDNSKEYVisible(domain string, kskTag, zskTag uint16, localKSK, localZSK *dns.DNSKEY) DNSKEYCheckResult {
-	result := DNSKEYCheckResult{Status: "error", MaterialMatched: localKSK != nil || localZSK != nil}
+func (v *Validator) checkDNSKEYVisible(domain string, kskTag, zskTag uint16, localKSK, localZSK *dns.DNSKEY, additional ...*dns.DNSKEY) DNSKEYCheckResult {
+	expectedKSKs, expectedZSKs := []*dns.DNSKEY{}, []*dns.DNSKEY{}
+	for _, key := range append([]*dns.DNSKEY{localKSK, localZSK}, additional...) {
+		if key == nil {
+			continue
+		}
+		if key.Flags&1 == 1 {
+			expectedKSKs = append(expectedKSKs, key)
+		} else {
+			expectedZSKs = append(expectedZSKs, key)
+		}
+	}
+	result := DNSKEYCheckResult{Status: "error", MaterialMatched: len(expectedKSKs)+len(expectedZSKs) > 0}
 
 	authNS, err := v.resolveNS(dns.Fqdn(domain))
 	if err != nil {
@@ -439,29 +509,43 @@ func (v *Validator) checkDNSKEYVisible(domain string, kskTag, zskTag uint16, loc
 		return result
 	}
 
-	// A served key counts as ours only when its complete material matches
-	// the local key (owner, flags, algorithm, public key); a key that merely
-	// shares the 16-bit tag is a different key (RA6X-032). Tags are the
-	// fallback only when no local key material could be loaded.
+	// A served key counts as ours only when its complete material matches a
+	// configured key (owner, flags, algorithm, public key); a key that merely
+	// shares the 16-bit tag is a different key (RA6X-032). Every permanent key
+	// in a role must be visible. Tags are the fallback only when no local key
+	// material for that role could be loaded.
+	foundKSK := make([]bool, len(expectedKSKs))
+	foundZSK := make([]bool, len(expectedZSKs))
 	for _, rr := range msg.Answer {
 		if dnskey, ok := rr.(*dns.DNSKEY); ok {
 			tag := dnskey.KeyTag()
 			result.KeyTags = append(result.KeyTags, tag)
-			if localKSK != nil {
-				if sameKeyMaterial(dnskey, localKSK) {
-					result.KSKFound = true
+			for i, key := range expectedKSKs {
+				if sameKeyMaterial(dnskey, key) {
+					foundKSK[i] = true
 				}
-			} else if tag == kskTag {
+			}
+			for i, key := range expectedZSKs {
+				if sameKeyMaterial(dnskey, key) {
+					foundZSK[i] = true
+				}
+			}
+			if len(expectedKSKs) == 0 && tag == kskTag {
 				result.KSKFound = true
 			}
-			if localZSK != nil {
-				if sameKeyMaterial(dnskey, localZSK) {
-					result.ZSKFound = true
-				}
-			} else if tag == zskTag {
+			if len(expectedZSKs) == 0 && tag == zskTag {
 				result.ZSKFound = true
 			}
 		}
+	}
+	anyKSK, anyZSK := result.KSKFound, result.ZSKFound
+	if len(expectedKSKs) > 0 {
+		result.KSKFound = allFound(foundKSK)
+		anyKSK = anyFound(foundKSK)
+	}
+	if len(expectedZSKs) > 0 {
+		result.ZSKFound = allFound(foundZSK)
+		anyZSK = anyFound(foundZSK)
 	}
 
 	if len(result.KeyTags) == 0 {
@@ -472,31 +556,76 @@ func (v *Validator) checkDNSKEYVisible(domain string, kskTag, zskTag uint16, loc
 
 	if result.KSKFound && result.ZSKFound {
 		result.Status = "pass"
-		result.Details = fmt.Sprintf("KSK (tag %d) and ZSK (tag %d) visible", kskTag, zskTag)
-	} else if result.KSKFound || result.ZSKFound {
+		result.Details = fmt.Sprintf("all configured KSKs (tags %s) and ZSKs (tags %s) visible", keyTagsString(expectedKSKs, kskTag), keyTagsString(expectedZSKs, zskTag))
+	} else if anyKSK || anyZSK {
 		result.Status = "partial"
-		missing := "ZSK"
-		if !result.KSKFound {
-			missing = "KSK"
+		switch {
+		case !anyKSK:
+			result.Details = "no configured KSK was found in the served DNSKEY set"
+		case !anyZSK:
+			result.Details = "no configured ZSK was found in the served DNSKEY set"
+		default:
+			result.Details = "a working key pair is visible, but one or more additional configured DNSKEYs are missing"
 		}
-		result.Details = fmt.Sprintf("%s (expected tag) not found in DNSKEY set", missing)
 	} else {
 		result.Status = "fail"
-		result.Details = fmt.Sprintf("DNSKEY records found but neither KSK (tag %d) nor ZSK (tag %d) match", kskTag, zskTag)
+		result.Details = fmt.Sprintf("DNSKEY records found but the configured KSKs (tags %s) and ZSKs (tags %s) do not all match", keyTagsString(expectedKSKs, kskTag), keyTagsString(expectedZSKs, zskTag))
 	}
 
 	return result
 }
 
+func allFound(found []bool) bool {
+	if len(found) == 0 {
+		return false
+	}
+	for _, ok := range found {
+		if !ok {
+			return false
+		}
+	}
+	return true
+}
+
+func anyFound(found []bool) bool {
+	for _, ok := range found {
+		if ok {
+			return true
+		}
+	}
+	return false
+}
+
+func keyTagsString(keys []*dns.DNSKEY, fallback uint16) string {
+	if len(keys) == 0 {
+		return fmt.Sprint(fallback)
+	}
+	tags := make([]int, 0, len(keys))
+	for _, key := range keys {
+		tags = append(tags, int(key.KeyTag()))
+	}
+	sort.Ints(tags)
+	parts := make([]string, 0, len(tags))
+	for _, tag := range tags {
+		parts = append(parts, fmt.Sprint(tag))
+	}
+	return strings.Join(parts, ", ")
+}
+
 // checkRRSIGPresent checks that SOA and DNSKEY have RRSIG records at the authoritative NS.
 // rrsigEval summarizes the RRSIGs covering one RRset in an answer.
 type rrsigEval struct {
-	present    bool      // an RRSIG covering the type by an expected key exists at all
-	valid      bool      // ...and one verifies cryptographically over the served RRset inside its validity window
-	expired    bool      // present, verifying, but ALL out of window (expired or not-yet-valid)
-	broken     bool      // present and in window, but none verifies over the served RRset
-	validExp   time.Time // expiration of the valid signature found (when valid)
-	expiredExp time.Time // earliest expiration among out-of-window sigs (for messaging)
+	present            bool      // an RRSIG covering the type by an expected key exists at all
+	valid              bool      // ...and every required algorithm has one that verifies inside its validity window
+	anyValid           bool      // at least one required algorithm has a verifying, in-window signature
+	expired            bool      // a required algorithm has only out-of-window verifying signatures
+	broken             bool      // a required algorithm has in-window signatures but none verifies
+	validExp           time.Time // earliest expiration among the valid signatures found
+	expiredExp         time.Time // earliest expiration among out-of-window sigs (for messaging)
+	requiredAlgorithms []uint8
+	missingAlgorithms  []uint8
+	expiredAlgorithms  []uint8
+	brokenAlgorithms   []uint8
 }
 
 // sameKeyMaterial reports whether two DNSKEYs are the same key: same owner,
@@ -586,6 +715,83 @@ func evalRRSIGCover(answer []dns.RR, covered uint16, keys []*dns.DNSKEY, now tim
 	return e
 }
 
+// evalRRSIGCoverAllAlgorithms applies RFC 6840 section 5.11 to an RRset: one
+// valid signature is required for every algorithm represented by the expected
+// keys. Multiple old/new keys in the same algorithm are alternatives during a
+// rollover, not additional algorithm requirements.
+func evalRRSIGCoverAllAlgorithms(answer []dns.RR, covered uint16, keys []*dns.DNSKEY, now time.Time) rrsigEval {
+	byAlgorithm := make(map[uint8][]*dns.DNSKEY)
+	for _, key := range keys {
+		if key != nil {
+			byAlgorithm[key.Algorithm] = append(byAlgorithm[key.Algorithm], key)
+		}
+	}
+	algorithms := make([]int, 0, len(byAlgorithm))
+	for algorithm := range byAlgorithm {
+		algorithms = append(algorithms, int(algorithm))
+	}
+	sort.Ints(algorithms)
+
+	out := rrsigEval{valid: len(algorithms) > 0}
+	for _, algorithmInt := range algorithms {
+		algorithm := uint8(algorithmInt)
+		out.requiredAlgorithms = append(out.requiredAlgorithms, algorithm)
+		one := evalRRSIGCover(answer, covered, byAlgorithm[algorithm], now)
+		out.present = out.present || one.present
+		if one.valid {
+			out.anyValid = true
+			if out.validExp.IsZero() || one.validExp.Before(out.validExp) {
+				out.validExp = one.validExp
+			}
+			continue
+		}
+		out.valid = false
+		switch {
+		case one.broken:
+			out.broken = true
+			out.brokenAlgorithms = append(out.brokenAlgorithms, algorithm)
+		case one.expired:
+			out.expired = true
+			out.expiredAlgorithms = append(out.expiredAlgorithms, algorithm)
+			if out.expiredExp.IsZero() || (!one.expiredExp.IsZero() && one.expiredExp.Before(out.expiredExp)) {
+				out.expiredExp = one.expiredExp
+			}
+		default:
+			out.missingAlgorithms = append(out.missingAlgorithms, algorithm)
+		}
+	}
+	return out
+}
+
+func algorithmNames(algorithms []uint8) string {
+	names := make([]string, 0, len(algorithms))
+	for _, algorithm := range algorithms {
+		names = append(names, signerpkg.AlgorithmName(algorithm))
+	}
+	return strings.Join(names, ", ")
+}
+
+func coverageDefects(soa, dnskey rrsigEval) string {
+	var defects []string
+	appendDefects := func(rrset string, evaluation rrsigEval) {
+		if len(evaluation.missingAlgorithms) > 0 {
+			defects = append(defects, fmt.Sprintf("%s missing %s", rrset, algorithmNames(evaluation.missingAlgorithms)))
+		}
+		if len(evaluation.brokenAlgorithms) > 0 {
+			defects = append(defects, fmt.Sprintf("%s invalid for %s", rrset, algorithmNames(evaluation.brokenAlgorithms)))
+		}
+		if len(evaluation.expiredAlgorithms) > 0 {
+			defects = append(defects, fmt.Sprintf("%s out of window for %s", rrset, algorithmNames(evaluation.expiredAlgorithms)))
+		}
+	}
+	appendDefects("SOA", soa)
+	appendDefects("DNSKEY", dnskey)
+	if len(defects) == 0 {
+		return "an expected signature path is unavailable"
+	}
+	return strings.Join(defects, "; ")
+}
+
 func (v *Validator) checkRRSIGPresent(domain string, kskTag, zskTag uint16, kskKeys, zskKeys []*dns.DNSKEY) RRSIGCheckResult {
 	result := RRSIGCheckResult{Status: "error"}
 	_, _ = kskTag, zskTag
@@ -613,50 +819,42 @@ func (v *Validator) checkRRSIGPresent(domain string, kskTag, zskTag uint16, kskK
 	// Signatures are verified with the local key material for each role.
 	// Without local keys the served DNSKEY RRset is the only key source; the
 	// result then proves consistency of what is served, not that it is ours.
+	// The fallback is role-filtered so a KSK signature cannot stand in for a
+	// missing ZSK signature or vice versa.
 	if len(kskKeys) == 0 || len(zskKeys) == 0 {
-		var served []*dns.DNSKEY
+		var servedKSKs, servedZSKs []*dns.DNSKEY
 		for _, rr := range dnskeyMsg.Answer {
 			if k, ok := rr.(*dns.DNSKEY); ok {
-				served = append(served, k)
+				if k.Flags&1 == 1 {
+					servedKSKs = append(servedKSKs, k)
+				} else {
+					servedZSKs = append(servedZSKs, k)
+				}
 			}
 		}
 		if len(kskKeys) == 0 {
-			kskKeys = served
+			kskKeys = servedKSKs
 		}
 		if len(zskKeys) == 0 {
-			zskKeys = served
+			zskKeys = servedZSKs
 		}
 	}
 	result.Verified = true
-	soa := evalRRSIGCover(soaMsg.Answer, dns.TypeSOA, zskKeys, now)
-	dnskey := evalRRSIGCover(dnskeyMsg.Answer, dns.TypeDNSKEY, kskKeys, now)
+	soa := evalRRSIGCoverAllAlgorithms(soaMsg.Answer, dns.TypeSOA, zskKeys, now)
+	dnskey := evalRRSIGCoverAllAlgorithms(dnskeyMsg.Answer, dns.TypeDNSKEY, kskKeys, now)
 
-	result.SOASigned = soa.valid
-	result.DNSKEYSigned = dnskey.valid
+	result.SOASigned = soa.anyValid
+	result.DNSKEYSigned = dnskey.anyValid
 
-	// An out-of-window or non-verifying RRSIG is a hard fail naming the
-	// cause, not a silent pass; a missing required signature is a proven
-	// defect too (Broken) even though one of the two RRsets validates.
+	// Pass requires every configured algorithm. If at least one complete path
+	// remains, a defect in an additional path is an operational warning rather
+	// than a false claim that ordinary validators SERVFAIL. If either RRset has
+	// no valid path, the defect is hard and Broken is set.
 	switch {
-	case soa.broken || dnskey.broken:
-		result.Status = "fail"
-		result.Broken = true
-		which := "SOA"
-		if !soa.broken {
-			which = "DNSKEY"
-		}
-		result.Details = fmt.Sprintf("RRSIG over %s is present and in window but does not verify against the served RRset and expected key; resolvers will SERVFAIL", which)
-	case soa.expired || dnskey.expired:
-		result.Status = "fail"
-		result.Broken = true
-		exp := soa.expiredExp
-		if exp.IsZero() || (!dnskey.expiredExp.IsZero() && dnskey.expiredExp.Before(exp)) {
-			exp = dnskey.expiredExp
-		}
-		result.Details = fmt.Sprintf("RRSIG present but outside its validity window (expired %s); resolvers will SERVFAIL", exp.Format(time.RFC3339))
 	case soa.valid && dnskey.valid:
-		// Both valid — flag as "partial" (approaching expiry) when either is
-		// within the configured refresh window, else pass.
+		// Complete configured-algorithm coverage. Flag as "partial"
+		// (approaching expiry) when any required signature is within the refresh
+		// window, else pass.
 		refresh := v.cfg.DNSSEC.SignatureRefresh.Duration
 		soonest := soa.validExp
 		if soonest.IsZero() || (!dnskey.validExp.IsZero() && dnskey.validExp.Before(soonest)) {
@@ -667,20 +865,69 @@ func (v *Validator) checkRRSIGPresent(domain string, kskTag, zskTag uint16, kskK
 			result.Details = fmt.Sprintf("RRSIG valid but within the refresh window (expires %s)", soonest.Format(time.RFC3339))
 		} else {
 			result.Status = "pass"
-			result.Details = "valid RRSIG found for both SOA and DNSKEY"
+			result.Details = fmt.Sprintf("valid RRSIG found for SOA and DNSKEY under every configured algorithm (%s)", algorithmNames(soa.requiredAlgorithms))
 		}
-	case soa.valid || dnskey.valid:
+	case soa.anyValid && dnskey.anyValid:
+		// A resolver-compatible path remains valid, but the served zone does not
+		// fulfill the signer's stronger permanent multi-algorithm promise. Keep
+		// this as an operational warning, not a false SERVFAIL verdict.
+		result.Status = "partial"
+		result.Details = "a valid DNSSEC path exists, but configured algorithm coverage is incomplete: " + coverageDefects(soa, dnskey)
+	case soa.broken || dnskey.broken:
+		result.Status = "fail"
+		result.Broken = true
+		var defects []string
+		if soa.broken {
+			defects = append(defects, fmt.Sprintf("SOA (%s)", algorithmNames(soa.brokenAlgorithms)))
+		}
+		if dnskey.broken {
+			defects = append(defects, fmt.Sprintf("DNSKEY (%s)", algorithmNames(dnskey.brokenAlgorithms)))
+		}
+		result.Details = fmt.Sprintf("RRSIG does not verify against the served RRset and expected key for %s; the configured multi-algorithm signing promise is broken", strings.Join(defects, "; "))
+	case soa.expired || dnskey.expired:
+		result.Status = "fail"
+		result.Broken = true
+		exp := soa.expiredExp
+		if exp.IsZero() || (!dnskey.expiredExp.IsZero() && dnskey.expiredExp.Before(exp)) {
+			exp = dnskey.expiredExp
+		}
+		var defects []string
+		if soa.expired {
+			defects = append(defects, fmt.Sprintf("SOA (%s)", algorithmNames(soa.expiredAlgorithms)))
+		}
+		if dnskey.expired {
+			defects = append(defects, fmt.Sprintf("DNSKEY (%s)", algorithmNames(dnskey.expiredAlgorithms)))
+		}
+		result.Details = fmt.Sprintf("RRSIG for %s is outside its validity window (earliest expiration %s)", strings.Join(defects, "; "), exp.Format(time.RFC3339))
+	case soa.anyValid || dnskey.anyValid:
 		result.Status = "partial"
 		result.Broken = true // one required signature is missing: with a DS at the parent this is bogus
 		missing := "DNSKEY"
-		if !soa.valid {
+		algorithms := dnskey.missingAlgorithms
+		if !soa.anyValid {
 			missing = "SOA"
+			algorithms = soa.missingAlgorithms
 		}
-		result.Details = fmt.Sprintf("valid RRSIG missing for %s", missing)
+		if len(algorithms) == 0 {
+			result.Details = fmt.Sprintf("complete configured-algorithm RRSIG coverage missing for %s", missing)
+		} else {
+			result.Details = fmt.Sprintf("valid RRSIG missing for %s under %s", missing, algorithmNames(algorithms))
+		}
 	default:
 		result.Status = "fail"
 		result.Broken = true
-		result.Details = "no valid RRSIG records found for SOA or DNSKEY"
+		var missing []string
+		if len(soa.missingAlgorithms) > 0 {
+			missing = append(missing, fmt.Sprintf("SOA (%s)", algorithmNames(soa.missingAlgorithms)))
+		}
+		if len(dnskey.missingAlgorithms) > 0 {
+			missing = append(missing, fmt.Sprintf("DNSKEY (%s)", algorithmNames(dnskey.missingAlgorithms)))
+		}
+		if len(missing) > 0 {
+			result.Details = "valid RRSIG missing under configured algorithms for " + strings.Join(missing, "; ")
+		} else {
+			result.Details = "no complete configured-algorithm RRSIG coverage found for SOA or DNSKEY"
+		}
 	}
 
 	return result

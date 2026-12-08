@@ -28,6 +28,8 @@ type ZoneStatusOutput struct {
 	SignaturesExp   time.Time                  `json:"signatures_expire,omitempty"`
 	KSK             *statepkg.KeyState         `json:"ksk,omitempty"`
 	ZSK             *statepkg.KeyState         `json:"zsk,omitempty"`
+	ParallelKSK     *statepkg.KeyState         `json:"parallel_ksk,omitempty"`
+	ParallelZSK     *statepkg.KeyState         `json:"parallel_zsk,omitempty"`
 	Rollover        *statepkg.RolloverState    `json:"rollover,omitempty"`
 	Warnings        []string                   `json:"warnings,omitempty"`
 	Errors          []string                   `json:"errors,omitempty"`
@@ -75,6 +77,8 @@ func buildStatusOutput(s *statepkg.State, configured ...string) *StatusOutput {
 			SignaturesExp:   zc.SignaturesExp,
 			KSK:             zc.KSK,
 			ZSK:             zc.ZSK,
+			ParallelKSK:     zc.ParallelKSK,
+			ParallelZSK:     zc.ParallelZSK,
 			Rollover:        zc.Rollover,
 			Warnings:        zc.Warnings,
 			Errors:          zc.Errors,
