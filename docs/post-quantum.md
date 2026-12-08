@@ -111,14 +111,15 @@ server such as NSD needs no support: it serves the records as data.
 
 ### Turning it on
 
-`MLDSA44` is an algorithm name like the others.
+`MLDSA44` is an algorithm name like the others. Add a single-algorithm test
+child without changing the default for the signer's other zones:
 
-A new ML-DSA-44-only test zone takes the configured algorithm when it is added:
-
-```toml
-[dnssec]
-algorithm = "MLDSA44"
+```sh
+sigillum-signer add mldsa44.example /path/to/mldsa44.example.db --algorithm MLDSA44
 ```
+
+The command records `algorithm = "MLDSA44"` in that zone's configuration, so
+future keys for it keep the override while ED25519 remains the global default.
 
 For a production zone, keep its existing algorithm and add ML-DSA-44 as a
 permanent parallel pair:

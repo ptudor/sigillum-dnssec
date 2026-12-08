@@ -58,7 +58,7 @@ func (f *wellBehavedRegistrar) handler(w http.ResponseWriter, r *http.Request) {
 		body, _ := io.ReadAll(r.Body)
 		var b map[string]any
 		_ = json.Unmarshal(body, &b)
-		algorithm := fmt.Sprintf("%v", b["algorithm"])
+		algorithm := fakeDynadotAlgorithmNumber(fmt.Sprintf("%v", b["algorithm"]))
 		if f.algorithmPuts == nil {
 			f.algorithmPuts = map[string]int{}
 		}
@@ -89,6 +89,18 @@ func (f *wellBehavedRegistrar) handler(w http.ResponseWriter, r *http.Request) {
 		}
 		io.WriteString(w, `{"code":200,"message":"Success","data":{"dnssec_info_list":[`+strings.Join(items, ",")+`]}}`)
 	}
+}
+
+func fakeDynadotAlgorithmNumber(value string) string {
+	values := map[string]string{
+		"rsa_sha256": "8", "rsa_sha512": "10", "ecdsa_p256_sha256": "13",
+		"ecdsa_p384_sha384": "14", "ed25519": "15", "ed448": "16",
+		"mldsa44": "18",
+	}
+	if number, ok := values[strings.ToLower(value)]; ok {
+		return number
+	}
+	return value
 }
 
 func (f *wellBehavedRegistrar) tags() []string {

@@ -502,6 +502,9 @@ on a transient API error.
   - `PUT    /restful/v2/domains/{domain}/dnssec` → accepts a **single** DS
     record per request (upsert by `key_tag`)
   - `DELETE /restful/v2/domains/{domain}/dnssec` → wipes the DS set
+- PUT uses the API's textual enum values (`ed25519`, `sha256`, and so on), not
+  IANA numbers. Algorithm 18 is offered as `mldsa44`; rejection follows the
+  optional parallel-DS withholding path.
 - Auth headers: `Authorization: Bearer <api_key>` plus a mandatory
   `X-Signature` computed as
   `base64(HMAC-SHA256(api_secret, api_key + "\n" + fullPathAndQuery + "\n" + xRequestId + "\n" + requestBody))`.

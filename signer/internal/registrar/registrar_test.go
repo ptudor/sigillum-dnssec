@@ -319,7 +319,7 @@ func TestDynadotGetDS_ErrorBody_MessageOnly(t *testing.T) {
 
 // TestDynadotAddDS_DocsShape verifies set_dnssec follows the docs' JSON
 // body shape verbatim: snake_case field names, key_tag as Integer,
-// everything else as String, AND all six documented fields serialized
+// documented enum names as strings, AND all six documented fields serialized
 // (including flags and public_key as empty strings for DS-form publishes).
 // Omitting the DNSKEY-form fields produced "algorithm is missing" even
 // with algorithm present, so this test guards against regressing to a
@@ -354,15 +354,62 @@ func TestDynadotAddDS_DocsShape(t *testing.T) {
 	// Every documented field must be present, with the type shown in the docs.
 	for _, want := range []string{
 		`"key_tag":12345`,
-		`"digest_type":"2"`,
+		`"digest_type":"sha256"`,
 		`"digest":"abcdef"`,
-		`"algorithm":"15"`,
+		`"algorithm":"ed25519"`,
 		`"flags":""`,
 		`"public_key":""`,
 	} {
 		if !strings.Contains(raw, want) {
 			t.Errorf("body missing %q; got %s", want, raw)
 		}
+	}
+}
+
+func TestDynadotAddDS_MLDSAUsesIANAMnemonic(t *testing.T) {
+	var got string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, _ := io.ReadAll(r.Body)
+		got = string(body)
+		w.Header().Set("Content-Type", "application/json")
+		io.WriteString(w, `{"code":200,"message":"Success"}`)
+	}))
+	defer srv.Close()
+
+	c := &DynadotClient{apiKey: "k", apiSecret: "s", baseURL: srv.URL, http: srv.Client()}
+	if err := c.AddDS(context.Background(), "example.com", []*dns.DS{mkDS(12345, 18, 2, "abcdef")}); err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []string{`"algorithm":"mldsa44"`, `"digest_type":"sha256"`} {
+		if !strings.Contains(got, want) {
+			t.Errorf("body missing %q: %s", want, got)
+		}
+	}
+}
+
+func TestDynadotWriteEnumValues(t *testing.T) {
+	algorithms := map[uint8]string{
+		8: "rsa_sha256", 10: "rsa_sha512", 13: "ecdsa_p256_sha256",
+		14: "ecdsa_p384_sha384", 15: "ed25519", 18: "mldsa44",
+	}
+	for input, want := range algorithms {
+		got, err := dynadotAlgorithmValue(input)
+		if err != nil || got != want {
+			t.Errorf("algorithm %d = %q, %v; want %q", input, got, err, want)
+		}
+	}
+	digests := map[uint8]string{2: "sha256", 4: "sha384"}
+	for input, want := range digests {
+		got, err := dynadotDigestTypeValue(input)
+		if err != nil || got != want {
+			t.Errorf("digest %d = %q, %v; want %q", input, got, err, want)
+		}
+	}
+	if _, err := dynadotAlgorithmValue(17); err == nil {
+		t.Fatal("an undocumented algorithm must be refused before a write")
+	}
+	if _, err := dynadotDigestTypeValue(5); err == nil {
+		t.Fatal("an undocumented digest type must be refused before a write")
 	}
 }
 

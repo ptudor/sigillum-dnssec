@@ -33,6 +33,13 @@ var ErrZoneNotInConfig = fmt.Errorf("zone table not found in config file")
 // that zone before it atomically replaces the file (ownership and mode
 // preserved).
 func AddZoneToConfigFile(configPath, domain, zonePath string) error {
+	return AddZoneToConfigFileWithAlgorithm(configPath, domain, zonePath, "")
+}
+
+// AddZoneToConfigFileWithAlgorithm appends a zone table with a per-zone
+// algorithm override. An empty algorithm has the same behavior and byte shape
+// as AddZoneToConfigFile.
+func AddZoneToConfigFileWithAlgorithm(configPath, domain, zonePath, algorithm string) error {
 	existing, err := os.ReadFile(configPath)
 	if err != nil {
 		return fmt.Errorf("reading config file: %w", err)
@@ -46,6 +53,13 @@ func AddZoneToConfigFile(configPath, domain, zonePath string) error {
 	if err != nil {
 		return fmt.Errorf("zone path: %w", err)
 	}
+	algorithmValue := ""
+	if algorithm != "" {
+		algorithmValue, err = tomlBasicString(algorithm)
+		if err != nil {
+			return fmt.Errorf("zone algorithm: %w", err)
+		}
+	}
 
 	// Append the new zone section, matching the previous formatting (a leading blank
 	// line before the table). Ensure exactly one separating newline regardless of
@@ -56,8 +70,11 @@ func AddZoneToConfigFile(configPath, domain, zonePath string) error {
 		buf = append(buf, '\n')
 	}
 	buf = append(buf, []byte(fmt.Sprintf("\n[zones.%s]\npath = %s\n", key, value))...)
+	if algorithmValue != "" {
+		buf = append(buf, []byte(fmt.Sprintf("algorithm = %s\n", algorithmValue))...)
+	}
 
-	if err := validateZoneEdit(existing, buf, domain, &ZoneConfig{Path: zonePath}); err != nil {
+	if err := validateZoneEdit(existing, buf, domain, &ZoneConfig{Path: zonePath, Algorithm: algorithm}); err != nil {
 		return err
 	}
 	if err := fsutil.WriteConfigFileAtomic(configPath, buf); err != nil {
@@ -150,7 +167,7 @@ func validateZoneEdit(original, candidate []byte, domain string, want *ZoneConfi
 	switch {
 	case want == nil && candHas:
 		return fmt.Errorf("zone %q would still be configured after the edit — it is also defined outside its table (original left unchanged)", domain)
-	case want != nil && (!candHas || !reflect.DeepEqual(candZone, map[string]any{"path": want.Path})):
+	case want != nil && (!candHas || !reflect.DeepEqual(candZone, wantedZoneMap(want))):
 		return fmt.Errorf("zone %q would not be configured as intended after the edit (original left unchanged)", domain)
 	}
 
@@ -160,6 +177,14 @@ func validateZoneEdit(original, candidate []byte, domain string, want *ZoneConfi
 		}
 	}
 	return nil
+}
+
+func wantedZoneMap(want *ZoneConfig) map[string]any {
+	out := map[string]any{"path": want.Path}
+	if want.Algorithm != "" {
+		out["algorithm"] = want.Algorithm
+	}
+	return out
 }
 
 // detachZone removes zones.<domain> from a generic TOML tree and returns it.

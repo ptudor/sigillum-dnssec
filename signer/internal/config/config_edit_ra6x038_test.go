@@ -166,6 +166,20 @@ func TestAddZone_TOMLCompatibleEscaping(t *testing.T) {
 	}
 }
 
+func TestAddZone_WithAlgorithmOverride(t *testing.T) {
+	p := writeCfg(t, "output_dir = \"/var/signed\"\ndata_dir = \"/var/lib\"\n\n[dnssec]\nalgorithm = \"ED25519\"\n")
+	before := mustParse(t, p)
+	if err := AddZoneToConfigFileWithAlgorithm(p, "mldsa.example", "/zones/mldsa.db", "MLDSA44"); err != nil {
+		t.Fatal(err)
+	}
+	after := mustParse(t, p)
+	zone := after.Zones["mldsa.example"]
+	if zone.Path != "/zones/mldsa.db" || zone.Algorithm != "MLDSA44" {
+		t.Fatalf("zone config = %+v", zone)
+	}
+	assertUnrelatedEqual(t, before, after, "mldsa.example")
+}
+
 // Commented headers, spaced/dotted syntax, literal keys, escapes in keys and a
 // final table without a trailing newline are all handled.
 func TestRemoveZone_HeaderSpellings(t *testing.T) {

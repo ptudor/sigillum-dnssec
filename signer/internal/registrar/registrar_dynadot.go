@@ -539,6 +539,48 @@ type dynadotSetDNSSECBody struct {
 	PublicKey  string `json:"public_key"`
 }
 
+// The REST v2 API documents enum names, not IANA numbers, for writes. GET
+// responses use yet another representation (for example "ED25519 (15)"),
+// which GetDS already accepts. ML-DSA-44 is sent under its IANA mnemonic so a
+// registrar deployment that has learned algorithm 18 can accept it; older
+// deployments reject it and the caller records the optional DS as withheld.
+var dynadotAlgorithmValues = map[uint8]string{
+	1:   "rsa_md5",
+	2:   "diffie_hellman",
+	3:   "dsa_sha1",
+	4:   "elliptic_curve",
+	5:   "rsa_sha1",
+	6:   "dsa_nsec3_sha1",
+	7:   "rsa_sha1_nsec3_sha1",
+	8:   "rsa_sha256",
+	10:  "rsa_sha512",
+	12:  "gost",
+	13:  "ecdsa_p256_sha256",
+	14:  "ecdsa_p384_sha384",
+	15:  "ed25519",
+	16:  "ed448",
+	18:  "mldsa44",
+	252: "indirect",
+	253: "private_dns",
+	254: "private_oid",
+}
+
+var dynadotDigestTypeValues = map[uint8]string{1: "sha1", 2: "sha256", 3: "gost", 4: "sha384"}
+
+func dynadotAlgorithmValue(algorithm uint8) (string, error) {
+	if value, ok := dynadotAlgorithmValues[algorithm]; ok {
+		return value, nil
+	}
+	return "", fmt.Errorf("DNSSEC algorithm %d has no Dynadot API value", algorithm)
+}
+
+func dynadotDigestTypeValue(digestType uint8) (string, error) {
+	if value, ok := dynadotDigestTypeValues[digestType]; ok {
+		return value, nil
+	}
+	return "", fmt.Errorf("DS digest type %d has no Dynadot API value", digestType)
+}
+
 // dnssecPath returns the fully-qualified request path for a zone. The
 // domain is lowercased because Dynadot rejects mixed-case input.
 func dnssecPath(domain string) string {
@@ -583,16 +625,24 @@ func (c *DynadotClient) GetDS(ctx context.Context, domain string) ([]*dns.DS, er
 
 // AddDS publishes DS records one at a time. Follows the docs' JSON body
 // shape exactly — all six documented fields, snake_case names, key_tag
-// as Integer, everything else as String. The DNSKEY-form fields (flags,
-// public_key) are serialized as empty strings because we always publish
-// in DS form; Dynadot appears to require the keys be present regardless.
+// as Integer, and the documented textual enum values for algorithm and
+// digest_type. The DNSKEY-form fields (flags, public_key) are serialized as
+// empty strings because we always publish in DS form.
 func (c *DynadotClient) AddDS(ctx context.Context, domain string, records []*dns.DS) error {
 	for _, ds := range records {
+		algorithm, err := dynadotAlgorithmValue(ds.Algorithm)
+		if err != nil {
+			return fmt.Errorf("set_dnssec (key_tag %d): %w", ds.KeyTag, err)
+		}
+		digestType, err := dynadotDigestTypeValue(ds.DigestType)
+		if err != nil {
+			return fmt.Errorf("set_dnssec (key_tag %d): %w", ds.KeyTag, err)
+		}
 		body := dynadotSetDNSSECBody{
 			KeyTag:     ds.KeyTag,
-			DigestType: strconv.FormatUint(uint64(ds.DigestType), 10),
+			DigestType: digestType,
 			Digest:     ds.Digest,
-			Algorithm:  strconv.FormatUint(uint64(ds.Algorithm), 10),
+			Algorithm:  algorithm,
 			Flags:      "",
 			PublicKey:  "",
 		}
@@ -706,17 +756,19 @@ func (c *DynadotClient) ReplaceDS(ctx context.Context, domain string, records []
 // parseDynadotUint8 parses Dynadot's algorithm / digest_type field into the
 // uint8 the DNS library expects. The live API returns labeled values like
 // "ED25519 (15)" or "SHA-256 (2)" rather than the bare numeric strings the
-// docs implied, so this accepts both shapes:
+// docs implied, so this accepts those shapes plus the enum names used for
+// writes (an API may echo them before normalizing its response):
 //
 //	"15"           → 15
 //	"ED25519 (15)" → 15
 //	"  2 "         → 2
 //	"SHA-256 (2)"  → 2
+//	"ed25519"      → 15
+//	"sha256"       → 2
 //
-// Strategy: try a bare numeric parse first; on failure, extract the integer
-// inside the last "(...)" group. Order matters — bare-numeric is the
-// documented contract, and we want a regression there to surface clearly
-// instead of silently being rescued by paren-extraction.
+// Strategy: retain compatibility with historical bare-numeric responses,
+// then extract the integer inside the last "(...)" group, then accept the
+// current write enums if the API echoes them before normalization.
 func parseDynadotUint8(s, field string) (uint8, error) {
 	s = strings.TrimSpace(s)
 	if s == "" {
@@ -733,5 +785,14 @@ func parseDynadotUint8(s, field string) (uint8, error) {
 			}
 		}
 	}
-	return 0, fmt.Errorf("dynadot %s %q: not a uint8 (expected bare integer or \"name (N)\" form)", field, s)
+	values := dynadotAlgorithmValues
+	if field == "digest_type" {
+		values = dynadotDigestTypeValues
+	}
+	for number, value := range values {
+		if strings.EqualFold(s, value) {
+			return number, nil
+		}
+	}
+	return 0, fmt.Errorf("dynadot %s %q: not a uint8 (expected an API enum, bare integer or \"name (N)\" form)", field, s)
 }

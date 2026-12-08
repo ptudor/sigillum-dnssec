@@ -22,7 +22,8 @@
 #   --send-id        Send X-Request-ID header (and sign with it). Default off,
 #                    matching the Go adapter's send_request_id=false default.
 #   --variant=NAME   For put: alternate body shapes for probing.
-#                    snake-empty    default; snake_case, all 6 fields, flags+public_key=""
+#                    snake-empty    default; snake_case, documented enum names,
+#                                   all 6 fields, flags+public_key=""
 #                    snake-omit     snake_case, omit flags + public_key entirely
 #                    camel-empty    camelCase, all 6 fields, flags+publicKey=""
 #                    keytag-string  key_tag serialized as string instead of int
@@ -108,21 +109,43 @@ sys.stdout.write(base64.b64encode(hmac.new(secret, msg, hashlib.sha256).digest()
 # build_body_put KEY_TAG ALG DIGEST_TYPE DIGEST  — selects shape by $VARIANT.
 # All snake-* variants put fields in the order the Go struct declares:
 #   key_tag, digest_type, digest, algorithm, flags, public_key.
+dynadot_algorithm_value() {
+  case "$1" in
+    1) echo rsa_md5 ;; 2) echo diffie_hellman ;; 3) echo dsa_sha1 ;;
+    4) echo elliptic_curve ;; 5) echo rsa_sha1 ;; 6) echo dsa_nsec3_sha1 ;;
+    7) echo rsa_sha1_nsec3_sha1 ;; 8) echo rsa_sha256 ;; 10) echo rsa_sha512 ;;
+    12) echo gost ;; 13) echo ecdsa_p256_sha256 ;; 14) echo ecdsa_p384_sha384 ;;
+    15) echo ed25519 ;; 16) echo ed448 ;; 18) echo mldsa44 ;;
+    252) echo indirect ;; 253) echo private_dns ;; 254) echo private_oid ;;
+    *) echo "$1" ;;
+  esac
+}
+
+dynadot_digest_value() {
+  case "$1" in
+    1) echo sha1 ;; 2) echo sha256 ;; 3) echo gost ;; 4) echo sha384 ;;
+    *) echo "$1" ;;
+  esac
+}
+
 build_body_put() {
   local kt="$1" alg="$2" dt="$3" dig="$4"
+  local api_alg api_dt
+  api_alg=$(dynadot_algorithm_value "$alg")
+  api_dt=$(dynadot_digest_value "$dt")
   case "$VARIANT" in
     snake-empty)
       printf '{"key_tag":%s,"digest_type":"%s","digest":"%s","algorithm":"%s","flags":"","public_key":""}' \
-        "$kt" "$dt" "$dig" "$alg" ;;
+        "$kt" "$api_dt" "$dig" "$api_alg" ;;
     snake-omit)
       printf '{"key_tag":%s,"digest_type":"%s","digest":"%s","algorithm":"%s"}' \
-        "$kt" "$dt" "$dig" "$alg" ;;
+        "$kt" "$api_dt" "$dig" "$api_alg" ;;
     camel-empty)
       printf '{"keyTag":%s,"digestType":"%s","digest":"%s","algorithm":"%s","flags":"","publicKey":""}' \
-        "$kt" "$dt" "$dig" "$alg" ;;
+        "$kt" "$api_dt" "$dig" "$api_alg" ;;
     keytag-string)
       printf '{"key_tag":"%s","digest_type":"%s","digest":"%s","algorithm":"%s","flags":"","public_key":""}' \
-        "$kt" "$dt" "$dig" "$alg" ;;
+        "$kt" "$api_dt" "$dig" "$api_alg" ;;
     labeled)
       # Mirrors the "NAME (N)" shape Dynadot's GET returns. Map common
       # algorithm/digest_type numbers back to the labeled form. Falls
@@ -145,7 +168,7 @@ build_body_put() {
         "$kt" "$dt" "$dig" "$alg" ;;
     minimal)
       printf '{"key_tag":%s,"digest_type":"%s","digest":"%s","algorithm":"%s"}' \
-        "$kt" "$dt" "$dig" "$alg" ;;
+        "$kt" "$api_dt" "$dig" "$api_alg" ;;
     *) echo "unknown --variant $VARIANT" >&2; exit 64 ;;
   esac
 }

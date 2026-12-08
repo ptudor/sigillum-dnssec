@@ -56,7 +56,7 @@ func TestDynadotProbeScript_SignaturesAndSecretHandling(t *testing.T) {
 	}{
 		{"get (empty body)", []string{"get", "Example.COM"}, ""},
 		{"del (empty body)", []string{"del", "example.com"}, ""},
-		{"put (json body)", []string{"put", "example.com", "12345", "15", "2", "ABCDEF"}, `{"key_tag":12345,"digest_type":"2","digest":"ABCDEF","algorithm":"15","flags":"","public_key":""}`},
+		{"put (json body)", []string{"put", "example.com", "12345", "15", "2", "ABCDEF"}, `{"key_tag":12345,"digest_type":"sha256","digest":"ABCDEF","algorithm":"ed25519","flags":"","public_key":""}`},
 		{"raw body ending in newline", []string{"raw", "PUT", "/restful/v2/domains/example.com/dnssec", "{\"k\":1}\n"}, "{\"k\":1}\n"},
 		{"get with request id", []string{"--send-id", "get", "example.com"}, ""},
 	}

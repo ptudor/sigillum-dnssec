@@ -139,6 +139,7 @@ visibility at authoritative nameservers, and SOA serial consistency.`,
 		Args:  cobra.ExactArgs(2),
 		RunE:  runAdd,
 	}
+	addCmd.Flags().String("algorithm", "", "DNSSEC algorithm for this zone (default: configured algorithm)")
 
 	// remove command
 	removeCmd := &cobra.Command{
@@ -1167,6 +1168,19 @@ func runValidate(cmd *cobra.Command, args []string) error {
 // runAdd adds a new domain
 func runAdd(cmd *cobra.Command, args []string) error {
 	domain := args[0]
+	algorithm := ""
+	if cmd != nil && cmd.Flags().Lookup("algorithm") != nil {
+		var err error
+		algorithm, err = cmd.Flags().GetString("algorithm")
+		if err != nil {
+			return fmt.Errorf("reading algorithm option: %w", err)
+		}
+		if algorithm != "" {
+			if _, err := signerpkg.AlgorithmFromName(algorithm); err != nil {
+				return err
+			}
+		}
+	}
 	// Record an absolute path: a cwd-relative arg works at add time but breaks
 	// when the daemon later starts from a different working directory (systemd
 	// with no WorkingDirectory → /). Resolve it now so the config always holds
@@ -1225,8 +1239,11 @@ func runAdd(cmd *cobra.Command, args []string) error {
 		return fmt.Errorf("config file not writable for zone append: %w", err)
 	}
 
-	// Add to in-memory config so signing works
-	cfg.Zones[domain] = config.ZoneConfig{Path: zonePath}
+	// Add to in-memory config so signing works. Preserve an explicit algorithm
+	// in the zone table: a mixed deployment can add an ML-DSA-only test child
+	// without changing the default used by every other new zone.
+	zoneConfig := config.ZoneConfig{Path: zonePath, Algorithm: algorithm}
+	cfg.Zones[domain] = zoneConfig
 
 	// Key files may already exist on disk from a previous management period
 	// (zone removed and re-added). Reusing them preserves the DS chain of
@@ -1292,7 +1309,7 @@ func runAdd(cmd *cobra.Command, args []string) error {
 	// Config append happens last. The pre-flight makes failure here unlikely,
 	// but if it still fails (race, disk full), unwind everything so state.json
 	// stays consistent with the config file.
-	if err := commitConfigEdit(config.AddZoneToConfigFile(configPath, domain, zonePath)); err != nil {
+	if err := commitConfigEdit(config.AddZoneToConfigFileWithAlgorithm(configPath, domain, zonePath, algorithm)); err != nil {
 		unwindAdd(cfg, state, domain, generated, origOutput, outputExisted)
 		return fmt.Errorf("adding zone to config file: %w", err)
 	}

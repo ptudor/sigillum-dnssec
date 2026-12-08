@@ -197,6 +197,9 @@ sigillum-signer sign --config /etc/sigillum-signer/config.toml
 # Add a new domain (generates fresh keys)
 sigillum-signer add example.com /path/to/zone.db --config config.toml
 
+# Override the default algorithm for this zone only
+sigillum-signer add mldsa44.example /path/to/mldsa44.example.db --algorithm MLDSA44 --config config.toml
+
 # Force re-sign a domain (bypasses change detection)
 sigillum-signer resign example.com --config config.toml
 

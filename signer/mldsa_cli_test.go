@@ -98,6 +98,43 @@ func TestMLDSA44_AddPrintsDSAndAdvisory(t *testing.T) {
 	}
 }
 
+// A mixed deployment can create an ML-DSA-only child without changing the
+// default algorithm for every other zone. The override must survive in the
+// appended zone table so future key generation keeps using ML-DSA-44.
+func TestMLDSA44_AddAlgorithmOverride(t *testing.T) {
+	dir, zonePath := mldsaCLIFixture(t, "ED25519")
+	cmd := &cobra.Command{}
+	cmd.Flags().String("algorithm", "", "")
+	if err := cmd.Flags().Set("algorithm", "MLDSA44"); err != nil {
+		t.Fatal(err)
+	}
+	var err error
+	out := captureStdout(t, func() { err = runAdd(cmd, []string{"pq.example", zonePath}) })
+	if err != nil {
+		t.Fatalf("add --algorithm: %v\n%s", err, out)
+	}
+	keys, sigs := signedAlgorithms(t, dir, "pq.example")
+	if len(keys) != 1 || keys[18] != 2 || len(sigs) != 1 || sigs[18] == 0 {
+		t.Fatalf("signed zone: DNSKEY algorithms %v, RRSIG algorithms %v", keys, sigs)
+	}
+	configBytes, err := os.ReadFile(configPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []string{`[zones."pq.example"]`, `algorithm = "MLDSA44"`} {
+		if !strings.Contains(string(configBytes), want) {
+			t.Fatalf("config lacks %q:\n%s", want, configBytes)
+		}
+	}
+	st, err := statepkg.LoadState(filepath.Join(dir, "state.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if zs := st.GetZone("pq.example"); zs == nil || zs.KSK.Algorithm != "MLDSA44" || zs.ZSK.Algorithm != "MLDSA44" {
+		t.Fatalf("zone state: %+v", zs)
+	}
+}
+
 // A classical `add` prints no advisory.
 func TestMLDSA44_ClassicalAddHasNoAdvisory(t *testing.T) {
 	_, zonePath := mldsaCLIFixture(t, "ED25519")

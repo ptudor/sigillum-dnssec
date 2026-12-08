@@ -7,12 +7,17 @@ Post-quantum DNSSEC: ML-DSA-44, algorithm 18 (`MLDSA44`), in both programs.
 today and how to use it.
 
 - Signer: `MLDSA44` is a signing algorithm — for new zones through
-  `algorithm = "MLDSA44"`, for existing ones through `rollover algorithm`
-  (to it and back), and for keys taken over with `import --keys-dir`. It is
-  opt-in and ED25519 remains the default. Private keys are stored as the
-  32-byte seed in the usual BIND-format file. `add` and `rollover algorithm`
-  print what the algorithm asks of the zone's nameservers, parent and
-  resolvers.
+  `add --algorithm MLDSA44` (or `algorithm = "MLDSA44"`), for existing ones
+  through `rollover algorithm` (to it and back), and for keys taken over with
+  `import --keys-dir`. It is opt-in and ED25519 remains the default. Private
+  keys are stored as the 32-byte seed in the usual BIND-format file. `add` and
+  `rollover algorithm` print what the algorithm asks of the zone's
+  nameservers, parent and resolvers.
+- Signer: Dynadot DNSSEC writes use the textual enum values required by the
+  REST v2 API (`ed25519`, `sha256`, and their peers), rather than IANA numbers
+  that the live API reports as a missing algorithm. Algorithm 18 is offered as
+  `mldsa44`; a registrar that has not enabled it follows the existing optional
+  parallel-DS withholding path.
 - Signer: `parallel enable <zone> MLDSA44` adds a permanent second KSK/ZSK
   pair without replacing the classical pair. Every authoritative RRset is
   signed by both algorithms; a missing key fails the signing pass closed.
