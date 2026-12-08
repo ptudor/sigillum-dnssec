@@ -135,8 +135,38 @@ signing fails closed and the last complete signed zone stays in place.
 The command does not publish a DS. It prints the parallel DS and the earliest
 cache-safe publication time: first the dual-signed generation must be confirmed
 served, then every cache that may hold the preceding DNSKEY RRset or data
-signature must expire. `sigillum-signer ds example.com` and the dashboard show
-both permanent KSKs. Registrar automation retains both DS records thereafter.
+signature must expire. That time is recorded, and until it has passed the DS
+is in no set the signer wants at the parent: `registrar push` does not send
+it and `registrar verify` does not report its absence. `sigillum-signer ds
+example.com` and the dashboard show both permanent KSKs and say, above the
+second one, whether it may be published yet.
+
+### The second DS is optional
+
+A zone signed by both algorithms is complete without a DS for the second one.
+It validates through its classical DS, and the ML-DSA-44 keys and signatures
+are served and can be checked directly. Publishing the second DS is what gives
+capable validators a post-quantum chain of trust, so it is worth doing where
+the parent accepts it, and nothing breaks where it does not.
+
+With registrar automation the signer offers the DS to the registrar once the
+safe time has passed. If the registrar refuses the record, for example because
+it does not know algorithm 18, the DS is recorded as withheld with the
+registrar's answer and is not offered again. The zone keeps both signatures,
+its status stays healthy, and other DS updates (a KSK rollover of the
+classical pair, for instance) proceed without it. A registrar that cannot be
+reached is simply asked again on the next cycle.
+
+```sh
+sigillum-signer parallel ds example.com            # what is the state, and the DS record
+sigillum-signer parallel ds example.com withhold   # keep the DS away from the parent
+sigillum-signer parallel ds example.com publish    # want it there (again)
+```
+
+`withhold` records the decision and, with registrar automation, removes the
+DS from the registrar if it is there. `publish` lifts it; use it when a
+registrar that refused algorithm 18 starts accepting it. Status output carries
+the same information as `parallel_ds`.
 
 The two ZSKs roll automatically and independently, serialized through the
 same crash-safe pre-publication state machine. KSK rollover defaults to the
@@ -174,7 +204,8 @@ sigillum-signer rollover algorithm example.com MLDSA44
 On a zone whose parallel pair is ML-DSA-44 this generates no keys. The
 existing pair becomes the zone's pair, so a DS already published for it stays
 valid, and the classical pair is retired by the same RFC 6781 sequence as any
-algorithm rollover. `rollover complete` checks that the ML-DSA-44 DS is at
+algorithm rollover. It is refused while the ML-DSA-44 DS is withheld: the
+rollover ends with that DS as the zone's only one. `rollover complete` checks that the ML-DSA-44 DS is at
 every parent server; only then is the classical DS removed, and both
 algorithms keep signing until one parent DS TTL after it is gone. Without
 `--force`, the classical DS is not removed while it is the zone's only DS.
@@ -199,6 +230,28 @@ sigillum-signer rollover algorithm example.com ED25519
 
 On a zone that has a parallel pair, `rollover algorithm` with a third
 algorithm replaces the primary pair and leaves the parallel pair in place.
+
+### Cancelling an algorithm rollover
+
+Until the old DS starts to be removed, an algorithm rollover can be undone:
+
+```sh
+sigillum-signer rollover cancel example.com
+```
+
+Both pairs sign the zone in those phases (`algo_ds_add_wait` and
+`algo_ds_propagation_wait`), so cancelling changes nothing a resolver sees at
+that moment. The old pair is the zone's pair again. What happens to the other
+pair depends on where it came from:
+
+- If the rollover had adopted the zone's permanent parallel pair, that pair is
+  the parallel pair again and the zone is dual-signed as before.
+- If the rollover generated the pair, it is retired the way `parallel disable`
+  retires one: its DS is taken off the parent if it got there, and its keys
+  leave the zone one parent DS TTL after the DS is known to be gone.
+
+Later phases cannot be cancelled, because the old DS may already be gone. Let
+such a rollover finish and reverse it with another `rollover algorithm`.
 
 `add`, `parallel enable` and `rollover algorithm` print a short notice when the
 algorithm is `MLDSA44`, repeating the three costs above.

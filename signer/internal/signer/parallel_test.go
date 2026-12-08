@@ -369,6 +369,9 @@ func TestPermanentParallelSigning_DisableWaitsForParentTTLAndPublication(t *test
 	publisher := &parallelRemovalPublisher{}
 	rm.SetDSPublisher(publisher)
 	rm.SetParentDSProbe(parallelRemovalProbe{tag: parallelTag})
+	// Registrar automation published the DS earlier. The parent not showing
+	// it (yet, or any more) does not excuse the registrar from dropping it.
+	z.state.Mutate(func() { zs.ParallelDS.PushedAt = time.Now().Add(-time.Hour) })
 
 	if err := rm.BeginParallelDisable(z.domain); err != nil {
 		t.Fatal(err)
@@ -411,6 +414,32 @@ func TestPermanentParallelSigning_DisableWaitsForParentTTLAndPublication(t *test
 		if sig, ok := rr.(*dns.RRSIG); ok && sig.Algorithm == 18 {
 			t.Fatalf("retired MLDSA44 signature remains over %s", dns.TypeToString[sig.TypeCovered])
 		}
+	}
+	if !zs.ParallelDS.IsZero() {
+		t.Fatalf("parallel DS state must end with the pair, got %+v", zs.ParallelDS)
+	}
+}
+
+// A parallel DS that was withheld or never published is not at the registrar
+// to remove. Replacing the registrar's set anyway would clear and restore the
+// primary DS for nothing, so the removal goes straight to its TTL wait.
+func TestPermanentParallelSigning_DisableLeavesRegistrarAloneWhenDSWasNeverPublished(t *testing.T) {
+	z, rm := parallelZone(t)
+	zs := z.state.GetZone(z.domain)
+	publisher := &parallelRemovalPublisher{}
+	rm.SetDSPublisher(publisher)
+	rm.SetParentDSProbe(parallelRemovalProbe{tag: zs.ParallelKSK.ID})
+	if err := rm.BeginParallelDisable(z.domain); err != nil {
+		t.Fatal(err)
+	}
+	if err := rm.CheckParallelRollover(z.domain); err != nil {
+		t.Fatal(err)
+	}
+	if len(publisher.ops) != 0 {
+		t.Fatalf("registrar operations = %v, want none for a DS that was never published", publisher.ops)
+	}
+	if zs.Rollover.State != statepkg.ParallelRolloverStateDSGoneWait || !zs.HasParallelSigning() {
+		t.Fatalf("state=%s parallel=%v, want the TTL wait with both pairs signing", zs.Rollover.State, zs.HasParallelSigning())
 	}
 }
 
@@ -610,19 +639,33 @@ func TestPermanentParallelSigning_AdoptionPropagationHorizon(t *testing.T) {
 	t.Run("dual-signed generation confirmed served", func(t *testing.T) {
 		z, rm := parallelZone(t)
 		zs := z.state.GetZone(z.domain)
-		want := zs.DNSKEYCacheHorizon
-		if zs.RRSIGCacheHorizon.After(want) {
-			want = zs.RRSIGCacheHorizon
+		if err := rm.CheckParallelDS(z.domain); err != nil {
+			t.Fatal(err)
 		}
-		if want.IsZero() || zs.PendingPublication {
-			t.Fatalf("fixture: horizon %s pending %v", want, zs.PendingPublication)
+		want := zs.ParallelDS.SafeAfter
+		if want.IsZero() {
+			t.Fatal("fixture: the parallel pair's propagation was not recorded")
 		}
 		if err := rm.StartAlgorithmRollover(z.domain, "MLDSA44"); err != nil {
 			t.Fatal(err)
 		}
 		if !zs.Rollover.PhaseHorizon.Equal(want) || zs.Rollover.PhaseFirstSigned.IsZero() {
-			t.Fatalf("phase horizon = %s (first signed %s), want the remembered cache horizon %s",
+			t.Fatalf("phase horizon = %s (first signed %s), want the parallel pair's recorded horizon %s",
 				zs.Rollover.PhaseHorizon, zs.Rollover.PhaseFirstSigned, want)
+		}
+	})
+	t.Run("horizon recorded at adoption when no cycle ran since", func(t *testing.T) {
+		z, rm := parallelZone(t)
+		zs := z.state.GetZone(z.domain)
+		if !zs.ParallelDS.SafeAfter.IsZero() {
+			t.Fatal("fixture: no check ran, the horizon must still be unset")
+		}
+		if err := rm.StartAlgorithmRollover(z.domain, "MLDSA44"); err != nil {
+			t.Fatal(err)
+		}
+		floor := zs.PublishedAt.Add(time.Duration(zs.PublishedMaxRRSIGTTL) * time.Second)
+		if zs.Rollover.PhaseHorizon.Before(floor) {
+			t.Fatalf("phase horizon = %s, want no earlier than the served generation plus its largest TTL (%s)", zs.Rollover.PhaseHorizon, floor)
 		}
 	})
 	t.Run("parallel keys not yet in a served generation", func(t *testing.T) {
@@ -649,7 +692,12 @@ func TestPermanentParallelSigning_AdoptionPropagationHorizon(t *testing.T) {
 	t.Run("dual-signed generation written but not confirmed", func(t *testing.T) {
 		z, rm := parallelZone(t)
 		zs := z.state.GetZone(z.domain)
-		z.state.Mutate(func() { zs.PendingPublication = true })
+		// As under publication = "hook" with the hook still to succeed: the
+		// only generation confirmed served predates the parallel keys.
+		z.state.Mutate(func() {
+			zs.PublishedGenerationSignedAt = zs.ParallelKSK.Created.Add(-time.Minute)
+			zs.PendingPublication = true
+		})
 		if err := rm.StartAlgorithmRollover(z.domain, "MLDSA44"); err != nil {
 			t.Fatal(err)
 		}
@@ -657,4 +705,476 @@ func TestPermanentParallelSigning_AdoptionPropagationHorizon(t *testing.T) {
 			t.Fatalf("phase horizon = %s, want it unset while publication is pending", zs.Rollover.PhaseHorizon)
 		}
 	})
+}
+
+// The DS of a parallel pair is wanted at the parent only from a recorded
+// instant: the confirmed publication of a generation that carries the pair,
+// plus the largest TTL it replaced. The instant is stamped once and later
+// re-signs do not move it.
+func TestParallelDS_WantedOnlyAfterTheRecordedHorizon(t *testing.T) {
+	z := newSemZone(t, "nsec", baseZone+"www IN A 192.0.2.10\n")
+	if err := z.signer.SignZone(z.domain); err != nil {
+		t.Fatal(err)
+	}
+	rm := NewRolloverManager(z.cfg, z.state)
+	if err := rm.EnableParallelSigning(z.domain, "MLDSA44"); err != nil {
+		t.Fatal(err)
+	}
+	zs := z.state.GetZone(z.domain)
+	now := time.Now()
+
+	// The served zone predates the pair: nothing can be said yet.
+	if err := rm.CheckParallelDS(z.domain); err != nil {
+		t.Fatal(err)
+	}
+	if !zs.ParallelDS.SafeAfter.IsZero() || zs.ParallelDSDesired(now.Add(365*24*time.Hour)) {
+		t.Fatalf("before the dual-signed zone is served: %+v, wanted=%v", zs.ParallelDS, zs.ParallelDSDesired(now.Add(365*24*time.Hour)))
+	}
+
+	if err := z.signer.SignZone(z.domain); err != nil {
+		t.Fatal(err)
+	}
+	if err := rm.CheckParallelDS(z.domain); err != nil {
+		t.Fatal(err)
+	}
+	stamped := zs.ParallelDS.SafeAfter
+	floor := zs.PublishedAt.Add(time.Duration(zs.PublishedMaxRRSIGTTL) * time.Second)
+	if stamped.IsZero() || stamped.Before(floor) || stamped.Before(zs.DNSKEYCacheHorizon) || stamped.Before(zs.RRSIGCacheHorizon) {
+		t.Fatalf("horizon %s, want no earlier than publication plus the largest TTL (%s) and the cache horizons (%s, %s)",
+			stamped, floor, zs.DNSKEYCacheHorizon, zs.RRSIGCacheHorizon)
+	}
+	if zs.ParallelDSDesired(stamped.Add(-time.Second)) || !zs.ParallelDSDesired(stamped) {
+		t.Fatal("the DS must be wanted from the horizon on and not a second before")
+	}
+
+	// A later generation does not move it; a restart keeps it.
+	z.setZone(t, baseZone+"www IN A 192.0.2.11\n")
+	if err := z.signer.SignZone(z.domain); err != nil {
+		t.Fatal(err)
+	}
+	if err := rm.CheckParallelDS(z.domain); err != nil {
+		t.Fatal(err)
+	}
+	if !zs.ParallelDS.SafeAfter.Equal(stamped) {
+		t.Fatalf("horizon moved from %s to %s on a re-sign", stamped, zs.ParallelDS.SafeAfter)
+	}
+	reloaded, err := statepkg.LoadState(z.cfg.StatePath())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := reloaded.GetZone(z.domain).ParallelDS.SafeAfter; !got.Equal(stamped) {
+		t.Fatalf("reloaded horizon %s, want %s", got, stamped)
+	}
+
+	// Withheld, or while the pair is being removed, it is not wanted.
+	z.state.Mutate(func() { zs.ParallelDS.Withheld = true })
+	if zs.ParallelDSDesired(stamped.Add(time.Hour)) {
+		t.Fatal("a withheld DS must not be wanted")
+	}
+	z.state.Mutate(func() { zs.ParallelDS.Withheld = false })
+	if err := rm.BeginParallelDisable(z.domain); err != nil {
+		t.Fatal(err)
+	}
+	if zs.ParallelDSDesired(stamped.Add(time.Hour)) {
+		t.Fatal("the DS of a pair being removed must not be wanted")
+	}
+}
+
+// parallelDSPublisher stands in for registrar automation offering the
+// parallel DS: it records what it was asked and plays one outcome.
+type parallelDSPublisher struct {
+	state   *statepkg.State
+	domain  string
+	outcome string // "accept", "refuse" or "unreachable"
+	ops     []string
+}
+
+func (p *parallelDSPublisher) PublishDS(_ string, op string) (bool, error) {
+	p.ops = append(p.ops, op)
+	zs := p.state.GetZone(p.domain)
+	switch p.outcome {
+	case "accept":
+		p.state.Mutate(func() { zs.ParallelDS.PushedAt = time.Now().UTC() })
+		return true, nil
+	case "refuse":
+		p.state.Mutate(func() {
+			zs.ParallelDS.Withheld = true
+			zs.ParallelDS.WithheldReason = "registrar refused algorithm 18"
+		})
+		return false, nil
+	}
+	return false, fmt.Errorf("registrar unreachable")
+}
+
+// Registrar automation offers the parallel DS once it is wanted. An accepted
+// DS is not offered again, a refused one is not offered again either, and an
+// unreachable registrar is asked on every cycle. None of the three is an
+// error of the check: nothing waits on this DS.
+func TestParallelDS_AutomationOffersItOnceWanted(t *testing.T) {
+	for _, tc := range []struct {
+		outcome string
+		wantOps int // after three cycles
+	}{{"accept", 1}, {"refuse", 1}, {"unreachable", 3}} {
+		t.Run(tc.outcome, func(t *testing.T) {
+			z, rm := parallelZone(t)
+			zs := z.state.GetZone(z.domain)
+			publisher := &parallelDSPublisher{state: z.state, domain: z.domain, outcome: tc.outcome}
+			rm.SetDSPublisher(publisher)
+
+			// Stamped, but the horizon has not passed: not offered.
+			if err := rm.CheckParallelDS(z.domain); err != nil {
+				t.Fatal(err)
+			}
+			if len(publisher.ops) != 0 {
+				t.Fatalf("offered before the horizon %s: %v", zs.ParallelDS.SafeAfter, publisher.ops)
+			}
+
+			z.state.Mutate(func() { zs.ParallelDS.SafeAfter = time.Now().Add(-time.Second) })
+			for range 3 {
+				if err := rm.CheckParallelDS(z.domain); err != nil {
+					t.Fatalf("a parallel DS outcome must never be an error of the check: %v", err)
+				}
+			}
+			if len(publisher.ops) != tc.wantOps {
+				t.Fatalf("registrar asked %d time(s) (%v), want %d", len(publisher.ops), publisher.ops, tc.wantOps)
+			}
+			for _, op := range publisher.ops {
+				if op != OpParallelDSAdd {
+					t.Fatalf("unexpected registrar operation %q", op)
+				}
+			}
+			// Whatever the registrar said, the zone signs with both pairs.
+			if err := z.signer.SignZone(z.domain); err != nil {
+				t.Fatal(err)
+			}
+			assertAlgorithms(t, parseSigned(t, z.outputPath(), z.domain), map[uint8]int{dns.ED25519: 2, 18: 2})
+		})
+	}
+}
+
+// A zone cannot be rolled to an algorithm whose DS is not to be published:
+// the rollover ends with that DS as the zone's only one.
+func TestPermanentParallelSigning_AdoptionRefusedWhileDSIsWithheld(t *testing.T) {
+	z, rm := parallelZone(t)
+	zs := z.state.GetZone(z.domain)
+	classicalKSK := zs.KSK.ID
+	z.state.Mutate(func() {
+		zs.ParallelDS.Withheld = true
+		zs.ParallelDS.WithheldReason = "dynadot refused the MLDSA44 DS"
+	})
+	err := rm.StartAlgorithmRollover(z.domain, "MLDSA44")
+	if err == nil || !strings.Contains(err.Error(), "withheld") || !strings.Contains(err.Error(), "parallel ds") {
+		t.Fatalf("error = %v, want a refusal naming the withheld DS and the command that lifts it", err)
+	}
+	if zs.Rollover != nil || zs.KSK.ID != classicalKSK || !zs.HasParallelSigning() {
+		t.Fatalf("a refused rollover changed state: KSK %+v parallel %v rollover %+v", zs.KSK, zs.HasParallelSigning(), zs.Rollover)
+	}
+}
+
+// Cancelling an ordinary algorithm rollover restores the single algorithm
+// the zone had. Nothing a resolver sees changes at the moment of cancelling:
+// the old pair is the zone's pair again and the generated pair is retired
+// like a permanent parallel pair, its keys leaving only after its DS is known
+// to be gone for one parent DS TTL.
+func TestAlgorithmRolloverCancel_RetiresTheGeneratedPair(t *testing.T) {
+	for _, phase := range []string{statepkg.AlgoRolloverStateDSAddWait, statepkg.AlgoRolloverStateDSPropagation} {
+		t.Run(phase, func(t *testing.T) {
+			z := newSemZone(t, "nsec", baseZone+"www IN A 192.0.2.10\n")
+			if err := z.signer.SignZone(z.domain); err != nil {
+				t.Fatal(err)
+			}
+			zs := z.state.GetZone(z.domain)
+			kg := NewKeyGenerator(z.cfg)
+			oldKSK, oldZSK := zs.KSK.ID, zs.ZSK.ID
+			oldKSKCreated := zs.KSK.Created
+			rm := NewRolloverManager(z.cfg, z.state)
+			if err := rm.StartAlgorithmRollover(z.domain, "MLDSA44"); err != nil {
+				t.Fatal(err)
+			}
+			if err := z.signer.SignZone(z.domain); err != nil {
+				t.Fatal(err)
+			}
+			newKSK, newZSK := zs.KSK.ID, zs.ZSK.ID
+			pushed := time.Time{}
+			if phase == statepkg.AlgoRolloverStateDSPropagation {
+				// The new DS reached the parent, added by registrar automation.
+				pushed = time.Now().Add(-time.Hour).UTC()
+				z.state.Mutate(func() { zs.Rollover.DSAddPushedAt = pushed })
+				if err := rm.CompleteAlgorithmRollover(z.domain, time.Now(), 60); err != nil {
+					t.Fatal(err)
+				}
+			}
+			horizon := zs.Rollover.PhaseHorizon
+			before, err := os.ReadFile(z.outputPath())
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			restoredParallel, err := rm.CancelAlgorithmRollover(z.domain)
+			if err != nil {
+				t.Fatalf("cancel: %v", err)
+			}
+			if restoredParallel {
+				t.Fatal("an ordinary rollover has no parallel signing to restore")
+			}
+			if zs.KSK.ID != oldKSK || zs.ZSK.ID != oldZSK || zs.KSK.Algorithm != "ED25519" || zs.ZSK.Algorithm != "ED25519" {
+				t.Fatalf("zone pair after cancel = KSK %+v ZSK %+v, want the old pair %d/%d", zs.KSK, zs.ZSK, oldKSK, oldZSK)
+			}
+			if d := zs.KSK.Created.Sub(oldKSKCreated); d < -time.Second || d > time.Second {
+				t.Fatalf("restored KSK created %s, want its original %s", zs.KSK.Created, oldKSKCreated)
+			}
+			if zs.KSK.Expires.IsZero() || zs.ZSK.Expires.IsZero() {
+				t.Fatalf("restored keys have no lifetime: %+v %+v", zs.KSK, zs.ZSK)
+			}
+			if !zs.HasParallelSigning() || zs.ParallelKSK.ID != newKSK || zs.ParallelZSK.ID != newZSK {
+				t.Fatalf("generated pair after cancel = %+v/%+v, want it kept signing as the parallel pair %d/%d", zs.ParallelKSK, zs.ParallelZSK, newKSK, newZSK)
+			}
+			r := zs.Rollover
+			if r == nil || r.Type != "parallel" || r.State != statepkg.ParallelRolloverStateDSRemoval || r.OldKeyID != newKSK || r.OldZSKID != newZSK || r.OldAlgorithm != "MLDSA44" {
+				t.Fatalf("removal record after cancel = %+v", r)
+			}
+			if !zs.ParallelDS.SafeAfter.Equal(horizon) || !zs.ParallelDS.PushedAt.Equal(pushed) || zs.ParallelDS.Withheld {
+				t.Fatalf("parallel DS state after cancel = %+v, want horizon %s and registrar marker %s carried over", zs.ParallelDS, horizon, pushed)
+			}
+			if liveTag(t, kg, z.domain, "ksk") != oldKSK || liveTag(t, kg, z.domain, "zsk") != oldZSK {
+				t.Fatal("the live key slots must hold the old pair again")
+			}
+			if _, err := statepkg.LoadState(z.cfg.StatePath()); err != nil {
+				t.Fatalf("persisted state after cancel does not load: %v", err)
+			}
+			after, err := os.ReadFile(z.outputPath())
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !bytes.Equal(after, before) {
+				t.Fatal("cancelling rewrote the signed zone; it must change nothing a resolver sees")
+			}
+
+			// Both pairs keep signing while the DS is checked and its TTL runs.
+			if err := z.signer.SignZone(z.domain); err != nil {
+				t.Fatalf("signing after cancel: %v", err)
+			}
+			records := parseSigned(t, z.outputPath(), z.domain)
+			assertAlgorithms(t, records, map[uint8]int{dns.ED25519: 2, 18: 2})
+			independentVerify(t, records, nil)
+
+			publisher := &parallelRemovalPublisher{}
+			rm.SetDSPublisher(publisher)
+			rm.SetParentDSProbe(parallelRemovalProbe{tag: newKSK})
+			if err := rm.CheckParallelRollover(z.domain); err != nil {
+				t.Fatal(err)
+			}
+			wantOps := 0
+			if !pushed.IsZero() {
+				wantOps = 1 // automation put the DS there; automation takes it away
+			}
+			if len(publisher.ops) != wantOps {
+				t.Fatalf("registrar operations = %v, want %d", publisher.ops, wantOps)
+			}
+			if zs.Rollover.State != statepkg.ParallelRolloverStateDSGoneWait || !zs.HasParallelSigning() {
+				t.Fatalf("state=%s parallel=%v, want the TTL wait with both pairs signing", zs.Rollover.State, zs.HasParallelSigning())
+			}
+			z.state.Mutate(func() { zs.Rollover.DSObservedAt = time.Now().Add(-2 * time.Second) })
+			if err := rm.CheckParallelRollover(z.domain); err != nil {
+				t.Fatal(err)
+			}
+			if err := z.signer.SignZone(z.domain); err != nil {
+				t.Fatal(err)
+			}
+			if err := rm.CheckParallelRollover(z.domain); err != nil {
+				t.Fatal(err)
+			}
+			if zs.Rollover != nil || zs.HasParallelSigning() || !zs.ParallelDS.IsZero() {
+				t.Fatalf("end state: rollover %+v parallel %v DS %+v, want the plain ED25519 zone", zs.Rollover, zs.HasParallelSigning(), zs.ParallelDS)
+			}
+			records = parseSigned(t, z.outputPath(), z.domain)
+			assertAlgorithms(t, records, map[uint8]int{dns.ED25519: 2})
+			independentVerify(t, records, nil)
+		})
+	}
+}
+
+// Cancelling a rollover that had adopted the zone's parallel pair returns the
+// zone to permanent dual signing, with the pair's DS state as it was.
+func TestAlgorithmRolloverCancel_RestoresAdoptedParallelPair(t *testing.T) {
+	z, rm := parallelZone(t)
+	zs := z.state.GetZone(z.domain)
+	kg := NewKeyGenerator(z.cfg)
+	if err := rm.CheckParallelDS(z.domain); err != nil {
+		t.Fatal(err)
+	}
+	pushed := time.Now().Add(-time.Hour).UTC()
+	z.state.Mutate(func() { zs.ParallelDS.PushedAt = pushed })
+	classicalKSK, classicalZSK := zs.KSK.ID, zs.ZSK.ID
+	pqKSK, pqZSK := zs.ParallelKSK.ID, zs.ParallelZSK.ID
+	parallelDS := zs.ParallelDS
+	tagsBefore := len(kg.existingKeyTags(z.domain))
+
+	if err := rm.StartAlgorithmRollover(z.domain, "MLDSA44"); err != nil {
+		t.Fatal(err)
+	}
+	if !zs.Rollover.AdoptedParallel || !zs.Rollover.DSAddPushedAt.Equal(pushed) {
+		t.Fatalf("adoption record = %+v, want it marked and carrying the registrar marker", zs.Rollover)
+	}
+	if err := z.signer.SignZone(z.domain); err != nil {
+		t.Fatal(err)
+	}
+
+	restoredParallel, err := rm.CancelAlgorithmRollover(z.domain)
+	if err != nil {
+		t.Fatalf("cancel: %v", err)
+	}
+	if !restoredParallel {
+		t.Fatal("cancelling an adoption must report that parallel signing is restored")
+	}
+	if zs.Rollover != nil {
+		t.Fatalf("rollover after cancel = %+v, want none: the zone is in its steady state", zs.Rollover)
+	}
+	if zs.KSK.ID != classicalKSK || zs.ZSK.ID != classicalZSK || zs.KSK.Algorithm != "ED25519" ||
+		!zs.HasParallelSigning() || zs.ParallelKSK.ID != pqKSK || zs.ParallelZSK.ID != pqZSK {
+		t.Fatalf("pairs after cancel = %+v/%+v parallel %+v/%+v", zs.KSK, zs.ZSK, zs.ParallelKSK, zs.ParallelZSK)
+	}
+	if !zs.ParallelDS.SafeAfter.Equal(parallelDS.SafeAfter) || !zs.ParallelDS.PushedAt.Equal(pushed) || zs.ParallelDS.Withheld {
+		t.Fatalf("parallel DS state after cancel = %+v, want %+v", zs.ParallelDS, parallelDS)
+	}
+	if liveTag(t, kg, z.domain, "ksk") != classicalKSK || liveTag(t, kg, z.domain, "zsk") != classicalZSK {
+		t.Fatal("the live key slots must hold the classical pair again")
+	}
+	if got := len(kg.existingKeyTags(z.domain)); got != tagsBefore {
+		t.Fatalf("key generations on disk went from %d to %d", tagsBefore, got)
+	}
+	if _, err := statepkg.LoadState(z.cfg.StatePath()); err != nil {
+		t.Fatalf("persisted state after cancel does not load: %v", err)
+	}
+	if err := z.signer.SignZone(z.domain); err != nil {
+		t.Fatal(err)
+	}
+	records := parseSigned(t, z.outputPath(), z.domain)
+	assertAlgorithms(t, records, map[uint8]int{dns.ED25519: 2, 18: 2})
+	independentVerify(t, records, nil)
+
+	// And the zone can be rolled to ML-DSA-44 again later.
+	if err := rm.StartAlgorithmRollover(z.domain, "MLDSA44"); err != nil {
+		t.Fatalf("adopting again after a cancel: %v", err)
+	}
+}
+
+// What cannot be cancelled says why and what to do instead, and changes
+// nothing.
+func TestAlgorithmRolloverCancel_Refusals(t *testing.T) {
+	t.Run("no rollover", func(t *testing.T) {
+		z := newSemZone(t, "nsec", baseZone)
+		if _, err := NewRolloverManager(z.cfg, z.state).CancelAlgorithmRollover(z.domain); err == nil {
+			t.Fatal("cancelled a rollover that does not exist")
+		}
+	})
+	t.Run("ksk rollover", func(t *testing.T) {
+		z := newSemZone(t, "nsec", baseZone)
+		rm := NewRolloverManager(z.cfg, z.state)
+		if err := rm.StartKSKRollover(z.domain); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := rm.CancelAlgorithmRollover(z.domain); err == nil || !strings.Contains(err.Error(), "algorithm rollover") {
+			t.Fatalf("error = %v, want a refusal for a KSK rollover", err)
+		}
+		if r := z.state.GetZone(z.domain).Rollover; r == nil || r.Type != "ksk" {
+			t.Fatalf("the KSK rollover was disturbed: %+v", r)
+		}
+	})
+	for _, phase := range []string{statepkg.AlgoRolloverStateOldDSRemoval, statepkg.AlgoRolloverStateRetiring} {
+		t.Run(phase, func(t *testing.T) {
+			z := newSemZone(t, "nsec", baseZone)
+			rm := NewRolloverManager(z.cfg, z.state)
+			if err := rm.StartAlgorithmRollover(z.domain, "ECDSAP256SHA256"); err != nil {
+				t.Fatal(err)
+			}
+			zs := z.state.GetZone(z.domain)
+			newKSK := zs.KSK.ID
+			z.state.Mutate(func() { zs.Rollover.State = phase })
+			_, err := rm.CancelAlgorithmRollover(z.domain)
+			if err == nil || !strings.Contains(err.Error(), "rollover algorithm "+z.domain+" ED25519") {
+				t.Fatalf("error = %v, want a refusal naming the command that reverses the finished rollover", err)
+			}
+			if zs.Rollover == nil || zs.Rollover.State != phase || zs.KSK.ID != newKSK || zs.HasParallelSigning() {
+				t.Fatalf("a refused cancel changed state: KSK %+v rollover %+v", zs.KSK, zs.Rollover)
+			}
+		})
+	}
+	t.Run("third algorithm beside a parallel pair", func(t *testing.T) {
+		z, rm := parallelZone(t)
+		if err := rm.StartAlgorithmRollover(z.domain, "ECDSAP256SHA256"); err != nil {
+			t.Fatal(err)
+		}
+		zs := z.state.GetZone(z.domain)
+		newKSK, pqKSK := zs.KSK.ID, zs.ParallelKSK.ID
+		if _, err := rm.CancelAlgorithmRollover(z.domain); err == nil || !strings.Contains(err.Error(), "parallel pair") {
+			t.Fatalf("error = %v, want a refusal: the parallel place is taken", err)
+		}
+		if zs.KSK.ID != newKSK || zs.ParallelKSK.ID != pqKSK || zs.Rollover == nil || zs.Rollover.Type != "algorithm" {
+			t.Fatalf("a refused cancel changed state: KSK %+v parallel %+v rollover %+v", zs.KSK, zs.ParallelKSK, zs.Rollover)
+		}
+	})
+}
+
+// Cancelling is one transaction: nothing changes when it cannot be saved, and
+// a crash between the saved record and the switch of the live key slots is
+// repaired by the next signing run.
+func TestAlgorithmRolloverCancel_IsOneTransaction(t *testing.T) {
+	start := func(t *testing.T) (*semZone, *RolloverManager, uint16, uint16) {
+		t.Helper()
+		z := newSemZone(t, "nsec", baseZone+"www IN A 192.0.2.10\n")
+		rm := NewRolloverManager(z.cfg, z.state)
+		zs := z.state.GetZone(z.domain)
+		oldKSK, oldZSK := zs.KSK.ID, zs.ZSK.ID
+		if err := rm.StartAlgorithmRollover(z.domain, "MLDSA44"); err != nil {
+			t.Fatal(err)
+		}
+		if err := z.signer.SignZone(z.domain); err != nil {
+			t.Fatal(err)
+		}
+		return z, rm, oldKSK, oldZSK
+	}
+	t.Run("save fails", func(t *testing.T) {
+		z, rm, _, _ := start(t)
+		zs := z.state.GetZone(z.domain)
+		kg := NewKeyGenerator(z.cfg)
+		newKSK, newZSK := zs.KSK.ID, zs.ZSK.ID
+		z.state.SetPath(filepath.Join(t.TempDir(), "missing", "state.json"))
+		if _, err := rm.CancelAlgorithmRollover(z.domain); err == nil {
+			t.Fatal("must fail when the cancellation cannot be saved")
+		}
+		if zs.Rollover == nil || zs.Rollover.Type != "algorithm" || zs.KSK.ID != newKSK || zs.ZSK.ID != newZSK || zs.HasParallelSigning() || !zs.ParallelDS.IsZero() {
+			t.Fatalf("in-memory state must be unchanged, got KSK %+v parallel %v rollover %+v", zs.KSK, zs.HasParallelSigning(), zs.Rollover)
+		}
+		if liveTag(t, kg, z.domain, "ksk") != newKSK || liveTag(t, kg, z.domain, "zsk") != newZSK {
+			t.Fatal("live keys must still be the rollover's new pair")
+		}
+	})
+	for _, step := range []string{"activate:ksk", "activate-mid:ksk", "activate:zsk"} {
+		t.Run(step+" fails after record saved", func(t *testing.T) {
+			z, rm, oldKSK, oldZSK := start(t)
+			rm.failpoint = failAt(step)
+			if _, err := rm.CancelAlgorithmRollover(z.domain); err == nil {
+				t.Fatal("must report the injected activation fault")
+			}
+			st, err := statepkg.LoadState(z.cfg.StatePath())
+			if err != nil {
+				t.Fatal(err)
+			}
+			got := st.GetZone(z.domain)
+			if got.KSK.ID != oldKSK || got.ZSK.ID != oldZSK || !got.HasParallelSigning() || got.Rollover == nil || got.Rollover.Type != "parallel" {
+				t.Fatalf("the cancellation must be on disk, got KSK %+v parallel %v rollover %+v", got.KSK, got.HasParallelSigning(), got.Rollover)
+			}
+			if err := NewSigner(z.cfg, st).SignZone(z.domain); err != nil {
+				t.Fatalf("signing after restart must switch the live slots back: %v", err)
+			}
+			kg := NewKeyGenerator(z.cfg)
+			if liveTag(t, kg, z.domain, "ksk") != oldKSK || liveTag(t, kg, z.domain, "zsk") != oldZSK {
+				t.Fatal("the live key slots must hold the old pair after the repair")
+			}
+			records := parseSigned(t, z.outputPath(), z.domain)
+			assertAlgorithms(t, records, map[uint8]int{dns.ED25519: 2, 18: 2})
+			independentVerify(t, records, nil)
+		})
+	}
 }

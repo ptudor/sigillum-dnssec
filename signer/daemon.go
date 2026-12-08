@@ -818,10 +818,11 @@ rolloverLoop:
 		}
 		rolloverFailed := false
 		for name, check := range map[string]func(string) error{
-			"ZSK":       snap.rollover.CheckZSKRollover,
-			"KSK":       snap.rollover.CheckKSKRollover,
-			"algorithm": snap.rollover.CheckAlgorithmRollover,
-			"parallel":  snap.rollover.CheckParallelRollover,
+			"ZSK":         snap.rollover.CheckZSKRollover,
+			"KSK":         snap.rollover.CheckKSKRollover,
+			"algorithm":   snap.rollover.CheckAlgorithmRollover,
+			"parallel":    snap.rollover.CheckParallelRollover,
+			"parallel DS": snap.rollover.CheckParallelDS,
 		} {
 			if err := check(domain); err != nil {
 				if fsutil.IsCommitted(err) {

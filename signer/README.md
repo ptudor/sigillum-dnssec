@@ -408,6 +408,20 @@ that DS immediately. ZSK rollover remains automatic for both pairs, one
 transition at a time. The `ds`, `dnskey`, status and dashboard outputs include
 both permanent pairs, and registrar reconciliation retains both DS records.
 
+The second pair's DS is optional. It is left out of the set wanted at the
+parent until the time `parallel enable` printed, so `registrar push` cannot
+publish it early and `registrar verify` does not report it missing. After
+that, registrar automation offers it once. A registrar that refuses the record
+(one that does not know algorithm 18, say) leaves the DS recorded as withheld:
+the zone keeps both signatures and stays healthy, and nothing else waits on
+it. Decide by hand with:
+
+```bash
+sigillum-signer parallel ds example.com            # state and DS record
+sigillum-signer parallel ds example.com withhold   # keep it away from the parent
+sigillum-signer parallel ds example.com publish    # want it there (again)
+```
+
 `parallel disable` first observes and remembers the live parent DS TTL, then
 makes the desired parent set primary-only. With registrar automation it sends
 that update; otherwise it waits for the operator to remove every DS for the
@@ -422,7 +436,8 @@ algorithm. No keys are generated: the existing pair becomes the zone's pair, a
 DS already published for it stays valid, and the original pair is retired by
 the ordinary algorithm rollover below. Without `--force`, `rollover complete`
 refuses until the remaining pair's DS is at every parent server, so the
-original DS is not removed while it is the zone's only DS.
+original DS is not removed while it is the zone's only DS. A pair whose DS is
+withheld cannot be the one that remains.
 
 Dual signatures preserve compatibility, but ordinary DNSSEC validation accepts
 either valid path. A validator policy must require the post-quantum path when
@@ -453,6 +468,20 @@ at every parent server; after the parent's DS TTL the OLD DS is removed (by
 automation or you, never before the new keys have propagated), and one more
 DS TTL after it is gone from every parent server the old-algorithm keys and
 signatures are retired automatically (RFC 6781 §4.1.4).
+
+Until the old DS starts to be removed (phases `algo_ds_add_wait` and
+`algo_ds_propagation_wait`) the rollover can be undone:
+
+```bash
+sigillum-signer rollover cancel example.com --config config.toml
+```
+
+The old pair is the zone's pair again at once, and nothing a resolver sees
+changes at that moment. A pair the rollover generated is then retired safely:
+its DS leaves the parent if it got there, and its keys leave the zone one
+parent DS TTL later. A pair the rollover had adopted from permanent parallel
+signing becomes the parallel pair again. Later phases cannot be cancelled;
+let the rollover finish and reverse it with another `rollover algorithm`.
 
 ## NSD Integration
 

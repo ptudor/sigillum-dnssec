@@ -27,6 +27,7 @@ func TestStateSchemaRoundTrip(t *testing.T) {
 		ZSK:             &KeyState{ID: 222, Algorithm: "ED25519", Created: now, Expires: now.Add(90 * 24 * time.Hour)},
 		ParallelKSK:     &KeyState{ID: 333, Algorithm: "MLDSA44", Created: now, Expires: now.Add(5 * 365 * 24 * time.Hour)},
 		ParallelZSK:     &KeyState{ID: 444, Algorithm: "MLDSA44", Created: now, Expires: now.Add(90 * 24 * time.Hour)},
+		ParallelDS:      ParallelDSState{SafeAfter: now.Add(time.Hour), Withheld: true, WithheldReason: "dynadot refused the MLDSA44 DS", PushedAt: now.Add(-time.Hour)},
 		Rollover: &RolloverState{
 			Type: "zsk", KeySet: KeySetParallel, State: ZSKRolloverStatePrePublish,
 			OldKeyID: 444, NewKeyID: 555,
@@ -64,6 +65,9 @@ func TestStateSchemaRoundTrip(t *testing.T) {
 	}
 	if got.ParallelKSK == nil || got.ParallelKSK.ID != 333 || got.ParallelZSK == nil || got.ParallelZSK.ID != 444 {
 		t.Errorf("parallel keys not preserved: %+v / %+v", got.ParallelKSK, got.ParallelZSK)
+	}
+	if !got.ParallelDS.equal(zs.ParallelDS) {
+		t.Errorf("parallel DS state not preserved: %+v, want %+v", got.ParallelDS, zs.ParallelDS)
 	}
 	if got.Rollover == nil || got.Rollover.State != ZSKRolloverStatePrePublish ||
 		got.Rollover.RolloverKeySet() != KeySetParallel || !got.Rollover.PhaseStarted.Equal(zs.Rollover.PhaseStarted) {

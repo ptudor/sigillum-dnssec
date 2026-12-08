@@ -10,6 +10,7 @@ import (
 	"github.com/miekg/dns"
 	signerpkg "github.com/ptudor/sigillum-dnssec/signer/internal/signer"
 	statepkg "github.com/ptudor/sigillum-dnssec/signer/internal/state"
+	"github.com/spf13/cobra"
 )
 
 // mldsaCLIFixture writes a config with the given default algorithm and a zone
@@ -253,4 +254,154 @@ func TestMLDSA44_RolloverAlgorithmAdoptsParallelPairCLI(t *testing.T) {
 		t.Fatalf("state after adoption: KSK %+v ZSK %+v parallel %v rollover %+v", zs.KSK, zs.ZSK, zs.HasParallelSigning(), zs.Rollover)
 	}
 
+}
+
+// `rollover cancel` undoes a rollover that had adopted the zone's parallel
+// pair: ED25519 is the zone's algorithm again, ML-DSA-44 is its permanent
+// parallel pair again, and the zone was dual-signed throughout.
+func TestMLDSA44_RolloverCancelRestoresParallelSigningCLI(t *testing.T) {
+	dir, zonePath := mldsaCLIFixture(t, "ED25519")
+	var err error
+	_ = captureStdout(t, func() { err = runAdd(nil, []string{"pq.example", zonePath}) })
+	if err != nil {
+		t.Fatalf("add: %v", err)
+	}
+	_ = captureStdout(t, func() { err = runParallelEnable(nil, []string{"pq.example", "MLDSA44"}) })
+	if err != nil {
+		t.Fatalf("parallel enable: %v", err)
+	}
+	st, err := statepkg.LoadState(filepath.Join(dir, "state.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	before := st.GetZone("pq.example")
+	if before.ParallelDS.SafeAfter.IsZero() {
+		t.Fatal("`parallel enable` must record from when the DS may be published once its zone is served")
+	}
+
+	// Nothing to cancel yet.
+	if err := runRolloverCancel(nil, []string{"pq.example"}); err == nil {
+		t.Fatal("cancelled a rollover that does not exist")
+	}
+	_ = captureStdout(t, func() { err = runRolloverAlgorithm(nil, []string{"pq.example", "MLDSA44"}) })
+	if err != nil {
+		t.Fatalf("rollover algorithm: %v", err)
+	}
+
+	out := captureStdout(t, func() { err = runRolloverCancel(nil, []string{"pq.example"}) })
+	if err != nil {
+		t.Fatalf("rollover cancel: %v\n%s", err, out)
+	}
+	for _, want := range []string{
+		"Algorithm rollover cancelled for pq.example: ED25519 is the zone's algorithm again.",
+		"MLDSA44 is its permanent parallel pair again",
+		"no key was removed",
+	} {
+		if !strings.Contains(out, want) {
+			t.Errorf("cancel output lacks %q:\n%s", want, out)
+		}
+	}
+	st, err = statepkg.LoadState(filepath.Join(dir, "state.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	zs := st.GetZone("pq.example")
+	if zs.Rollover != nil || zs.KSK.ID != before.KSK.ID || zs.ZSK.ID != before.ZSK.ID ||
+		!zs.HasParallelSigning() || zs.ParallelKSK.ID != before.ParallelKSK.ID || zs.ParallelZSK.ID != before.ParallelZSK.ID {
+		t.Fatalf("state after cancel: KSK %+v ZSK %+v parallel %+v/%+v rollover %+v", zs.KSK, zs.ZSK, zs.ParallelKSK, zs.ParallelZSK, zs.Rollover)
+	}
+	if !zs.ParallelDS.SafeAfter.Equal(before.ParallelDS.SafeAfter) {
+		t.Fatalf("parallel DS horizon after cancel = %s, want the original %s", zs.ParallelDS.SafeAfter, before.ParallelDS.SafeAfter)
+	}
+	keys, sigs := signedAlgorithms(t, dir, "pq.example")
+	if keys[dns.ED25519] != 2 || keys[18] != 2 || sigs[dns.ED25519] == 0 || sigs[dns.ED25519] != sigs[18] {
+		t.Fatalf("zone after cancel: DNSKEY algorithms %v, RRSIG algorithms %v", keys, sigs)
+	}
+
+	// Only an algorithm rollover can be cancelled. Any other transition is
+	// refused outright: nothing is printed as if it had worked, and the
+	// transition is left as it was.
+	cfg, live, err := loadConfigAndState()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := signerpkg.NewRolloverManager(cfg, live).BeginParallelDisable("pq.example"); err != nil {
+		t.Fatalf("starting a parallel removal: %v", err)
+	}
+	out = captureStdout(t, func() { err = runRolloverCancel(nil, []string{"pq.example"}) })
+	if err == nil || !strings.Contains(err.Error(), "only an algorithm rollover can be cancelled") {
+		t.Fatalf("cancelling a parallel removal: error = %v, want a refusal", err)
+	}
+	if strings.Contains(out, "cancelled") {
+		t.Fatalf("a refused cancel reported success:\n%s", out)
+	}
+	st, err = statepkg.LoadState(filepath.Join(dir, "state.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if r := st.GetZone("pq.example").Rollover; r == nil || r.Type != "parallel" {
+		t.Fatalf("the parallel removal was disturbed by a refused cancel: %+v", r)
+	}
+}
+
+// Without a registrar the operator decides about the parallel DS by hand:
+// `parallel ds` reports, `withhold` and `publish` record the decision, and
+// `ds` says on the record itself whether it belongs at the parent.
+func TestMLDSA44_ParallelDSCLI(t *testing.T) {
+	dir, zonePath := mldsaCLIFixture(t, "ED25519")
+	var err error
+	_ = captureStdout(t, func() { err = runAdd(nil, []string{"pq.example", zonePath}) })
+	if err != nil {
+		t.Fatalf("add: %v", err)
+	}
+	if err := runParallelDS(nil, []string{"pq.example"}); err == nil {
+		t.Fatal("`parallel ds` reported on a zone without a parallel pair")
+	}
+	_ = captureStdout(t, func() { err = runParallelEnable(nil, []string{"pq.example", "MLDSA44"}) })
+	if err != nil {
+		t.Fatalf("parallel enable: %v", err)
+	}
+	dsCmd := &cobra.Command{}
+	dsCmd.Flags().Bool("json", false, "")
+
+	out := captureStdout(t, func() { err = runParallelDS(nil, []string{"pq.example"}) })
+	if err != nil || !strings.Contains(out, "Do not publish before") || !strings.Contains(out, "Algorithm: 18 (MLDSA44)") {
+		t.Fatalf("report right after enable (err %v):\n%s", err, out)
+	}
+	out = captureStdout(t, func() { err = runDS(dsCmd, []string{"pq.example"}) })
+	if err != nil || !strings.Contains(out, ";; Permanent parallel KSK. Do not publish before") {
+		t.Fatalf("`ds` must head the parallel record with its state (err %v):\n%s", err, out)
+	}
+
+	out = captureStdout(t, func() { err = runParallelDS(nil, []string{"pq.example", "withhold"}) })
+	if err != nil || !strings.Contains(out, "is withheld") || !strings.Contains(out, "remove it there") {
+		t.Fatalf("withhold (err %v):\n%s", err, out)
+	}
+	st, err := statepkg.LoadState(filepath.Join(dir, "state.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if zs := st.GetZone("pq.example"); !zs.ParallelDS.Withheld || !zs.HasParallelSigning() {
+		t.Fatalf("state after withhold: %+v", zs.ParallelDS)
+	}
+	out = captureStdout(t, func() { err = runDS(dsCmd, []string{"pq.example"}) })
+	if err != nil || !strings.Contains(out, ";; Permanent parallel KSK. Withheld, not to be published") {
+		t.Fatalf("`ds` after withhold (err %v):\n%s", err, out)
+	}
+	// A zone whose second DS is withheld cannot be rolled to that algorithm.
+	if err := runRolloverAlgorithm(nil, []string{"pq.example", "MLDSA44"}); err == nil || !strings.Contains(err.Error(), "withheld") {
+		t.Fatalf("rollover to a withheld algorithm: %v", err)
+	}
+
+	out = captureStdout(t, func() { err = runParallelDS(nil, []string{"pq.example", "publish"}) })
+	if err != nil || !strings.Contains(out, "wanted at the parent again") {
+		t.Fatalf("publish (err %v):\n%s", err, out)
+	}
+	st, err = statepkg.LoadState(filepath.Join(dir, "state.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if zs := st.GetZone("pq.example"); zs.ParallelDS.Withheld || zs.ParallelDS.WithheldReason != "" {
+		t.Fatalf("state after publish: %+v", zs.ParallelDS)
+	}
 }

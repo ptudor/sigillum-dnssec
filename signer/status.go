@@ -30,6 +30,7 @@ type ZoneStatusOutput struct {
 	ZSK             *statepkg.KeyState         `json:"zsk,omitempty"`
 	ParallelKSK     *statepkg.KeyState         `json:"parallel_ksk,omitempty"`
 	ParallelZSK     *statepkg.KeyState         `json:"parallel_zsk,omitempty"`
+	ParallelDS      *ParallelDSStatus          `json:"parallel_ds,omitempty"`
 	Rollover        *statepkg.RolloverState    `json:"rollover,omitempty"`
 	Warnings        []string                   `json:"warnings,omitempty"`
 	Errors          []string                   `json:"errors,omitempty"`
@@ -79,6 +80,7 @@ func buildStatusOutput(s *statepkg.State, configured ...string) *StatusOutput {
 			ZSK:             zc.ZSK,
 			ParallelKSK:     zc.ParallelKSK,
 			ParallelZSK:     zc.ParallelZSK,
+			ParallelDS:      parallelDSStatus(zc),
 			Rollover:        zc.Rollover,
 			Warnings:        zc.Warnings,
 			Errors:          zc.Errors,

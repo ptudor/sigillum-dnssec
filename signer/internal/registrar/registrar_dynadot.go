@@ -340,7 +340,7 @@ func (c *DynadotClient) do(ctx context.Context, method, path string, body any) (
 				msg = http.StatusText(resp.StatusCode)
 			}
 		}
-		return nil, &dispatchedError{fmt.Errorf("dynadot %s %s: HTTP %d: %s", method, path, resp.StatusCode, msg)}
+		return nil, &dispatchedError{&statusError{method: method, path: path, status: resp.StatusCode, msg: msg}}
 	}
 	if env.Code != 0 && (env.Code < 200 || env.Code >= 300) {
 		// Dynadot sometimes returns HTTP 200 with a failure code in the
@@ -354,10 +354,35 @@ func (c *DynadotClient) do(ctx context.Context, method, path string, body any) (
 		if msg == "" {
 			msg = truncate(strings.TrimSpace(string(raw)), 256)
 		}
-		return nil, &dispatchedError{fmt.Errorf("dynadot %s %s: envelope code %d: %s", method, path, env.Code, msg)}
+		return nil, &dispatchedError{&statusError{method: method, path: path, status: env.Code, msg: msg, envelope: true}}
 	}
 
 	return env.Data, nil
+}
+
+// statusError is a failure status the registrar answered with: the HTTP
+// status, or the code in the response envelope when Dynadot reports a failure
+// under HTTP 200.
+type statusError struct {
+	method, path string
+	status       int
+	msg          string
+	envelope     bool
+}
+
+func (e *statusError) Error() string {
+	if e.envelope {
+		return fmt.Sprintf("dynadot %s %s: envelope code %d: %s", e.method, e.path, e.status, e.msg)
+	}
+	return fmt.Sprintf("dynadot %s %s: HTTP %d: %s", e.method, e.path, e.status, e.msg)
+}
+
+// Is makes a refused DS submission match ErrDSRejected. 400 and 422 are how
+// the API refuses the content of a request; credentials (401, 403), rate
+// limits (429) and server faults (5xx) say nothing about the record.
+func (e *statusError) Is(target error) bool {
+	return target == ErrDSRejected && e.method == http.MethodPut &&
+		(e.status == http.StatusBadRequest || e.status == http.StatusUnprocessableEntity)
 }
 
 // dispatchedError wraps a failure from a request that may have reached the

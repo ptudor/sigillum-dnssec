@@ -84,8 +84,9 @@ Design constraints:
 - Registrar integration is **opt-in per zone** — a zone with no
   `registrar = "..."` line behaves exactly as before (copy-paste DS yourself).
 - The signer never deletes old DS records unprompted. Removal happens only
-  inside a KSK or algorithm rollover, or a permanent-pair disable, that the
-  operator explicitly started. Rollover removal waits for the new keys to
+  inside a KSK or algorithm rollover, a permanent-pair disable, a cancelled
+  algorithm rollover or `parallel ds withhold`, each of which the operator
+  explicitly started. Rollover removal waits for the new keys to
   propagate; permanent-pair removal keeps both pairs active until the old DS
   is absent and its parent TTL has elapsed.
 - Failures to reach the registrar are logged and surfaced in status output,
@@ -129,6 +130,13 @@ sigillum-signer import example.com /path/to/zone.db --keys-dir /var/named/keys/e
 sigillum-signer rollover start example.com    # Begin KSK or ZSK rollover
 sigillum-signer rollover status example.com   # Show rollover state
 sigillum-signer rollover complete example.com # Finalize after DS updated
+sigillum-signer rollover algorithm example.com ED25519  # Change algorithm (RFC 6781 §4.1.4)
+sigillum-signer rollover cancel example.com   # Undo an algorithm rollover before the old DS is removed
+
+# Permanent second algorithm pair
+sigillum-signer parallel enable example.com MLDSA44   # Add it; every RRset gets both signatures
+sigillum-signer parallel ds example.com [publish|withhold]  # Its DS is optional: show or decide
+sigillum-signer parallel disable example.com  # Retire it (DS first, keys one parent DS TTL later)
 
 # Export for registrar
 sigillum-signer ds example.com                # Print DS records
@@ -405,9 +413,30 @@ the zone's pair (live slots, `KSK`/`ZSK` in state), records the former primary
 pair as the rollover's old generation and clears `ParallelKSK`/`ParallelZSK`.
 The phases above then retire the former primary pair. This is how a
 dual-signed zone drops its original algorithm; `parallel disable` only ever
-retires the second pair. If the generation confirmed served already carries
-the adopted keys, `phase_horizon` starts at the zone's remembered cache
-horizons instead of waiting for a new publication.
+retires the second pair. `phase_horizon` starts at the pair's recorded
+`parallel_ds.safe_after`, so a pair that has long been served does not wait
+for a new publication; a pair whose DS is withheld is refused.
+
+`rollover cancel` reverses this, and any algorithm rollover still in
+`algo_ds_add_wait` or `algo_ds_propagation_wait`: the old pair returns to the
+live slots and `KSK`/`ZSK`, and the new pair becomes `ParallelKSK`/`ParallelZSK`
+with `ParallelDS` taken from the rollover's `phase_horizon` and
+`ds_add_pushed_at`. Two complete pairs sign in those phases, so the move
+changes no record. A rollover marked `adopted_parallel` ends there; any other
+continues in the same transaction as a parallel removal
+(`parallel_ds_removal_wait`), which retires the generated pair.
+
+### The parallel pair's DS is optional
+
+`ZoneState.ParallelDS` says whether the second KSK's DS belongs at the parent:
+`safe_after` (the instant the pair's keys and signatures have propagated;
+`CheckParallelDS` stamps it once, by the rule an algorithm rollover applies to
+its new keys), `withheld` with `withheld_reason`, and `pushed_at` (registrar
+automation published it). `ZoneState.ParallelDSDesired` is the single test,
+and `BuildDSSet` includes the DS only when it holds. Nothing may ever wait on
+this DS: a zone is healthy dual-signed without it, and a registrar that
+refuses it (`registrar.ErrDSRejected`: HTTP 400/422 on the submission) ends
+with it withheld, not with a failed or retried update.
 
 The daemon will remind you (in status output) if a rollover needs you.
 
@@ -448,6 +477,10 @@ type Registrar interface {
 | new DNSKEY RRset propagated (daemon, KSK)          | `ReplaceDS([new KSK])`, retried every cycle until it succeeds |
 | old-DS-removal phase (daemon, algorithm)           | `ReplaceDS([new KSK])`, once the new keys have propagated |
 | ZSK rollover                                       | nothing — ZSK doesn't touch DS                           |
+| `parallel enable`                                  | nothing at start; `AddDS([parallel KSK])` alone by the daemon once the pair has propagated. Refused → recorded as withheld, never retried |
+| any update while a parallel DS is wanted but not yet accepted | `AddDS([parallel KSK])` alone first; refused or failing, it is left out of that update |
+| `parallel ds <zone> withhold`                      | `ReplaceDS` without it, only if the registrar holds it    |
+| `parallel disable`, cancelled algorithm rollover   | `ReplaceDS` without the pair's DS, only if it is at the parent or automation published it |
 
 Auto-publish on `add` is deliberately additive, not destructive. If a publish
 attempt fails (e.g., upstream API outage), an `AddDS` leaves whatever the

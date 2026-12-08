@@ -112,11 +112,14 @@ type ZoneState struct {
 	// part of the zone's steady-state DNSKEY RRset and sign every generation.
 	// They live in their immutable tag-named slots; the legacy live ksk/zsk
 	// slots remain the primary pair for backward compatibility.
-	ParallelKSK *KeyState      `json:"parallel_ksk,omitempty"`
-	ParallelZSK *KeyState      `json:"parallel_zsk,omitempty"`
-	Rollover    *RolloverState `json:"rollover,omitempty"`
-	Warnings    []string       `json:"warnings,omitempty"`
-	Errors      []string       `json:"errors,omitempty"`
+	ParallelKSK *KeyState `json:"parallel_ksk,omitempty"`
+	ParallelZSK *KeyState `json:"parallel_zsk,omitempty"`
+	// ParallelDS records whether the parallel KSK's DS belongs at the parent.
+	// It is zero whenever the zone has no parallel pair.
+	ParallelDS ParallelDSState `json:"parallel_ds,omitzero"`
+	Rollover   *RolloverState  `json:"rollover,omitempty"`
+	Warnings   []string        `json:"warnings,omitempty"`
+	Errors     []string        `json:"errors,omitempty"`
 	// ForceResign is set whenever a rollover transition changes which keys
 	// must be published or used for signing, and cleared on the next
 	// successful sign. It replaces the old "re-sign every cycle while a
@@ -216,6 +219,53 @@ func (z *ZoneState) HasParallelSigning() bool {
 	return z != nil && z.ParallelKSK != nil && z.ParallelZSK != nil
 }
 
+// ParallelDSState records whether the DS of the permanent parallel KSK belongs
+// at the parent. The parallel pair signs every generation regardless: a zone
+// may stay dual-signed with no DS for the second algorithm, validating through
+// its primary DS alone, for as long as the parent does not accept one.
+type ParallelDSState struct {
+	// SafeAfter is the instant from which the DS may appear at the parent:
+	// the generation carrying the parallel keys and their signatures is
+	// confirmed served and every resolver cache that may hold an earlier
+	// generation has expired. Zero until that generation is confirmed, and
+	// the DS is in no desired set before it.
+	SafeAfter time.Time `json:"safe_after,omitzero"`
+	// Withheld keeps the DS out of every desired set: the operator decided
+	// so, or the registrar refused the record. Nothing waits on a withheld
+	// DS; the zone keeps both signatures.
+	Withheld bool `json:"withheld,omitempty"`
+	// WithheldReason says why, in the registrar's own words when it refused.
+	WithheldReason string `json:"withheld_reason,omitempty"`
+	// PushedAt is when registrar automation published the DS. While it is
+	// zero and the DS is wanted, automation tries the DS on its own before it
+	// includes the DS in any set, so a refusal cannot fail another update.
+	PushedAt time.Time `json:"pushed_at,omitzero"`
+}
+
+func (p ParallelDSState) equal(q ParallelDSState) bool {
+	return p.SafeAfter.Equal(q.SafeAfter) && p.Withheld == q.Withheld &&
+		p.WithheldReason == q.WithheldReason && p.PushedAt.Equal(q.PushedAt)
+}
+
+// IsZero reports whether nothing is recorded (also what omitzero consults).
+func (p ParallelDSState) IsZero() bool {
+	return p.SafeAfter.IsZero() && !p.Withheld && p.WithheldReason == "" && p.PushedAt.IsZero()
+}
+
+// ParallelDSDesired reports whether the parallel KSK's DS belongs in the DS
+// set wanted at the parent at the given instant: the zone has a parallel pair
+// that is not being removed, the DS is not withheld, and the pair's keys and
+// signatures have propagated.
+func (z *ZoneState) ParallelDSDesired(now time.Time) bool {
+	if z == nil || !z.HasParallelSigning() || z.ParallelDS.Withheld {
+		return false
+	}
+	if z.Rollover != nil && z.Rollover.Type == "parallel" {
+		return false
+	}
+	return !z.ParallelDS.SafeAfter.IsZero() && !now.Before(z.ParallelDS.SafeAfter)
+}
+
 // clone returns a copy of the key state (nil-safe).
 func (k *KeyState) clone() *KeyState {
 	if k == nil {
@@ -280,7 +330,12 @@ type RolloverState struct {
 	// algorithm's DS for an algorithm rollover, which happens only once the
 	// new keys and signatures have propagated (RM51X-001). Zero until then.
 	DSAddPushedAt time.Time `json:"ds_add_pushed_at,omitempty"`
-	Action        string    `json:"action"` // Human-readable next step
+	// AdoptedParallel marks an algorithm rollover whose new pair is the
+	// zone's former permanent parallel pair rather than freshly generated
+	// keys. Cancelling such a rollover returns the zone to dual signing;
+	// cancelling any other retires the new pair.
+	AdoptedParallel bool   `json:"adopted_parallel,omitempty"`
+	Action          string `json:"action"` // Human-readable next step
 }
 
 // NewKeysPropagatedBy reports, for a KSK or algorithm rollover, whether the
@@ -528,6 +583,8 @@ func validateZoneEntry(name string, z *ZoneState) error {
 		if z.ParallelKSK.Algorithm == z.KSK.Algorithm {
 			return fmt.Errorf("zone %q: parallel and primary key pairs both use %q; parallel signing requires distinct algorithms", name, z.KSK.Algorithm)
 		}
+	} else if !z.ParallelDS.IsZero() {
+		return fmt.Errorf("zone %q: parallel DS state is recorded but the zone has no parallel key pair", name)
 	}
 	if z.Rollover != nil {
 		if err := validateRolloverState(z); err != nil {
@@ -566,6 +623,9 @@ func validateRolloverState(z *ZoneState) error {
 	}
 	if r.Type == "parallel" && keySet != KeySetParallel {
 		return fmt.Errorf("parallel-signing removal must target key set %q", KeySetParallel)
+	}
+	if r.AdoptedParallel && r.Type != "algorithm" {
+		return fmt.Errorf("%s rollover is marked as adopting a parallel pair; only an algorithm rollover can", r.Type)
 	}
 	targetKSK := z.KSKForSet(keySet)
 	targetZSK := z.ZSKForSet(keySet)
@@ -951,18 +1011,20 @@ func rolloverStateEqual(a, b *RolloverState) bool {
 		a.Started.Equal(b.Started) && a.PhaseStarted.Equal(b.PhaseStarted) && a.PhaseFirstSigned.Equal(b.PhaseFirstSigned) &&
 		a.PhaseHorizon.Equal(b.PhaseHorizon) && a.DSObservedAt.Equal(b.DSObservedAt) && a.ParentDSTTL == b.ParentDSTTL &&
 		a.OldDSRemovedAt.Equal(b.OldDSRemovedAt) && a.DSRemovalPushedAt.Equal(b.DSRemovalPushedAt) &&
-		a.DSAddPushedAt.Equal(b.DSAddPushedAt) && a.Action == b.Action
+		a.DSAddPushedAt.Equal(b.DSAddPushedAt) && a.AdoptedParallel == b.AdoptedParallel && a.Action == b.Action
 }
 
 func keysRolloverEqual(a, b *ZoneState) bool {
 	return keyStateEqual(a.KSK, b.KSK) && keyStateEqual(a.ZSK, b.ZSK) &&
 		keyStateEqual(a.ParallelKSK, b.ParallelKSK) && keyStateEqual(a.ParallelZSK, b.ParallelZSK) &&
+		a.ParallelDS.equal(b.ParallelDS) &&
 		rolloverStateEqual(a.Rollover, b.Rollover)
 }
 
 func copyKeysRollover(dst, src *ZoneState) {
 	dst.KSK, dst.ZSK = src.KSK.clone(), src.ZSK.clone()
 	dst.ParallelKSK, dst.ParallelZSK = src.ParallelKSK.clone(), src.ParallelZSK.clone()
+	dst.ParallelDS = src.ParallelDS
 	dst.Rollover = nil
 	if src.Rollover != nil {
 		r := *src.Rollover

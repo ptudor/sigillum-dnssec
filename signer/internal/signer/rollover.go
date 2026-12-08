@@ -71,6 +71,11 @@ const OpRolloverNewDSAdd = "rollover_new_ds_add"
 // confirms this removal and its DS TTL elapses.
 const OpParallelDSRemoval = "parallel_ds_removal"
 
+// OpParallelDSAdd publishes the DS of a permanent parallel KSK once its keys
+// and signatures have propagated. It is best effort: a registrar that refuses
+// the record leaves the zone dual-signed with the DS recorded as withheld.
+const OpParallelDSAdd = "parallel_ds_add"
+
 // RolloverManager handles key rollover operations
 type RolloverManager struct {
 	cfg   *config.Config
@@ -154,6 +159,9 @@ func (rm *RolloverManager) EnableParallelSigning(domain, algorithm string) error
 	rm.state.Mutate(func() {
 		zoneState.ParallelKSK = parallelKSK
 		zoneState.ParallelZSK = parallelZSK
+		// The DS stays out of every desired set until CheckParallelDS has
+		// seen this pair's first generation confirmed served.
+		zoneState.ParallelDS = statepkg.ParallelDSState{}
 		zoneState.ForceResign = true
 	})
 	if err := rm.state.Save(); err != nil {
@@ -161,6 +169,7 @@ func (rm *RolloverManager) EnableParallelSigning(domain, algorithm string) error
 			rm.state.Mutate(func() {
 				zoneState.ParallelKSK = nil
 				zoneState.ParallelZSK = nil
+				zoneState.ParallelDS = statepkg.ParallelDSState{}
 				zoneState.ForceResign = oldForceResign
 			})
 			return fmt.Errorf("saving permanent parallel-signing state (primary keys and live slots are unchanged; staged keys left at %s and %s): %w",
@@ -186,20 +195,79 @@ func (rm *RolloverManager) BeginParallelDisable(domain string) error {
 	if zoneState.Rollover != nil {
 		return fmt.Errorf("rollover already in progress")
 	}
-	parallelKSK, parallelZSK := zoneState.ParallelKSK, zoneState.ParallelZSK
-	rm.state.Mutate(func() {
-		zoneState.Rollover = &statepkg.RolloverState{
-			Type:         "parallel",
-			KeySet:       statepkg.KeySetParallel,
-			State:        statepkg.ParallelRolloverStateDSRemoval,
-			OldKeyID:     parallelKSK.ID,
-			OldZSKID:     parallelZSK.ID,
-			OldAlgorithm: parallelKSK.Algorithm,
-			Started:      time.Now().UTC(),
-			Action:       fmt.Sprintf("Do not remove the %s DS yet: the signer must first observe and remember its live parent TTL", parallelKSK.Algorithm),
-		}
-	})
+	record := parallelRemovalRecord(zoneState.ParallelKSK, zoneState.ParallelZSK)
+	rm.state.Mutate(func() { zoneState.Rollover = record })
 	metrics.RecordRolloverOperation(domain, "parallel", "disable-start")
+	return rm.state.Save()
+}
+
+// parallelRemovalRecord is the first phase of removing a permanent parallel
+// pair: its DS leaves the parent while both pairs keep signing.
+func parallelRemovalRecord(parallelKSK, parallelZSK *statepkg.KeyState) *statepkg.RolloverState {
+	return &statepkg.RolloverState{
+		Type:         "parallel",
+		KeySet:       statepkg.KeySetParallel,
+		State:        statepkg.ParallelRolloverStateDSRemoval,
+		OldKeyID:     parallelKSK.ID,
+		OldZSKID:     parallelZSK.ID,
+		OldAlgorithm: parallelKSK.Algorithm,
+		Started:      time.Now().UTC(),
+		Action:       fmt.Sprintf("Do not remove the %s DS yet: the signer must first observe and remember its live parent TTL", parallelKSK.Algorithm),
+	}
+}
+
+// CheckParallelDS maintains the publication state of a permanent parallel
+// pair's DS (ZoneState.ParallelDS). It stamps, once, the instant from which
+// that DS may appear at the parent. From then on registrar automation
+// publishes it: a failure to reach the registrar is retried every cycle, and
+// a registrar that refuses the record ends the attempts — the publisher
+// records the DS as withheld and the zone simply stays dual-signed without
+// it. Nothing else ever waits on this DS.
+func (rm *RolloverManager) CheckParallelDS(domain string) error {
+	zoneState := rm.state.GetZone(domain)
+	if zoneState == nil || !zoneState.HasParallelSigning() {
+		return nil
+	}
+	if err := rm.stampParallelPropagation(zoneState); err != nil {
+		return err
+	}
+	if rm.publisher == nil || !zoneState.ParallelDSDesired(time.Now().UTC()) || !zoneState.ParallelDS.PushedAt.IsZero() {
+		return nil
+	}
+	if _, err := rm.publisher.PublishDS(domain, OpParallelDSAdd); err != nil {
+		slog.Warn("[ROLLOVER] publishing the parallel DS failed; retrying next cycle (the zone stays dual-signed either way)",
+			"domain", domain, "error", err)
+	}
+	return nil
+}
+
+// stampParallelPropagation records, once per parallel pair, the instant from
+// which the pair's DS may appear at the parent: the confirmed publication of
+// a generation signed after both parallel keys existed, plus the zone's
+// largest TTL, never earlier than the zone's remembered cache horizons
+// (RA6X-027). It is the same rule an algorithm rollover applies to
+// its new keys (stampNewKeyPropagation): a validator that insists on the
+// algorithm a DS names must find that algorithm's keys and signatures in
+// everything it still holds. Later re-signs do not move it.
+func (rm *RolloverManager) stampParallelPropagation(zoneState *statepkg.ZoneState) error {
+	if !zoneState.HasParallelSigning() || !zoneState.ParallelDS.SafeAfter.IsZero() {
+		return nil
+	}
+	newestKey := zoneState.ParallelKSK.Created
+	if zoneState.ParallelZSK.Created.After(newestKey) {
+		newestKey = zoneState.ParallelZSK.Created
+	}
+	if !zoneState.PublishedSince(newestKey) {
+		return nil
+	}
+	horizon := zoneState.PublishedAt.Add(rm.zskRetireFloor(zoneState))
+	if zoneState.DNSKEYCacheHorizon.After(horizon) {
+		horizon = zoneState.DNSKEYCacheHorizon
+	}
+	if zoneState.RRSIGCacheHorizon.After(horizon) {
+		horizon = zoneState.RRSIGCacheHorizon
+	}
+	rm.state.Mutate(func() { zoneState.ParallelDS.SafeAfter = horizon })
 	return rm.state.Save()
 }
 
@@ -313,7 +381,20 @@ func (rm *RolloverManager) CheckParallelRollover(domain string) error {
 		if rm.probe == nil {
 			return nil
 		}
-		if rm.publisher != nil && r.DSRemovalPushedAt.IsZero() {
+		parallelAlgorithmPresent := false
+		for _, ds := range observation.DSRecords {
+			if ds.Algorithm == parallelAlgorithm {
+				parallelAlgorithmPresent = true
+				break
+			}
+		}
+		atParent := !observation.AbsentOnAll[r.OldKeyID] || parallelAlgorithmPresent
+		// The registrar is asked to drop the DS when a parent server still
+		// has it, or when automation published it and the parent may simply
+		// not show it yet. A DS that was withheld or never published is not
+		// there to remove, and replacing the registrar's set regardless would
+		// clear and restore the primary DS for nothing.
+		if rm.publisher != nil && r.DSRemovalPushedAt.IsZero() && (atParent || !zoneState.ParallelDS.PushedAt.IsZero()) {
 			published, err := rm.publisher.PublishDS(domain, OpParallelDSRemoval)
 			if err != nil {
 				slog.Warn("[ROLLOVER] parallel DS removal failed; retrying next cycle", "domain", domain, "error", err)
@@ -329,14 +410,7 @@ func (rm *RolloverManager) CheckParallelRollover(domain string) error {
 				}
 			}
 		}
-		parallelAlgorithmPresent := false
-		for _, ds := range observation.DSRecords {
-			if ds.Algorithm == parallelAlgorithm {
-				parallelAlgorithmPresent = true
-				break
-			}
-		}
-		if !observation.AbsentOnAll[r.OldKeyID] || parallelAlgorithmPresent {
+		if atParent {
 			return nil
 		}
 		ttl := maxUint32(observation.TTL, r.ParentDSTTL)
@@ -358,6 +432,7 @@ func (rm *RolloverManager) CheckParallelRollover(domain string) error {
 		rm.state.Mutate(func() {
 			zoneState.ParallelKSK = nil
 			zoneState.ParallelZSK = nil
+			zoneState.ParallelDS = statepkg.ParallelDSState{}
 			r.State = statepkg.ParallelRolloverStateRetiring
 			r.PhaseStarted = now
 			r.Action = "Automatic: parallel keys removed from the zone; removal completes once that single-algorithm generation is confirmed served"
@@ -1190,6 +1265,11 @@ func (rm *RolloverManager) adoptParallelPair(domain string, zoneState *statepkg.
 	oldKSKState, oldZSKState := zoneState.KSK, zoneState.ZSK
 	newKSKState, newZSKState := zoneState.ParallelKSK, zoneState.ParallelZSK
 	oldAlgorithm, newAlgorithm := oldKSKState.Algorithm, newKSKState.Algorithm
+	if zoneState.ParallelDS.Withheld {
+		// The rollover ends with this pair's DS as the zone's only one.
+		return fmt.Errorf("the %s DS is withheld (%s), and a zone cannot be rolled to an algorithm whose DS is not to be published; run `sigillum-signer parallel ds %s publish` first",
+			newAlgorithm, withheldReason(zoneState.ParallelDS), domain)
+	}
 
 	slog.Info("[ROLLOVER] Starting algorithm rollover to the zone's permanent parallel pair",
 		"domain", domain,
@@ -1212,24 +1292,20 @@ func (rm *RolloverManager) adoptParallelPair(domain string, zoneState *statepkg.
 		return fmt.Errorf("verifying parallel ZSK before making it the zone's ZSK: %w", err)
 	}
 
-	// The adopted keys are usually long served. When the generation confirmed
-	// served was signed after both existed, it carries them and their
-	// signatures, and the zone's cache horizons already bound every resolver
-	// still holding an earlier generation (RA6X-027): that is this rollover's
-	// propagation horizon. Otherwise it is stamped from the next confirmed
-	// publication, as for newly generated keys.
-	var firstServed, horizon time.Time
-	newestKey := newKSKState.Created
-	if newZSKState.Created.After(newestKey) {
-		newestKey = newZSKState.Created
+	// The adopted keys are usually long served, and the instant from which
+	// their DS may be at the parent is already on record for the parallel
+	// pair: it is this rollover's propagation horizon, so the operator is not
+	// asked to hold back a DS that may have been published for months. When
+	// the pair has not been confirmed served yet the horizon stays unset and
+	// is stamped from the next confirmed publication, as for new keys.
+	if err := rm.stampParallelPropagation(zoneState); err != nil && !fsutil.IsCommitted(err) {
+		return fmt.Errorf("recording the parallel pair's propagation before the rollover: %w", err)
 	}
-	if !newKSKState.Created.IsZero() && !newZSKState.Created.IsZero() &&
-		!zoneState.PendingPublication && zoneState.PublishedSince(newestKey) {
+	parallelDS := zoneState.ParallelDS
+	horizon := parallelDS.SafeAfter
+	var firstServed time.Time
+	if !horizon.IsZero() {
 		firstServed = zoneState.PublishedAt
-		horizon = zoneState.DNSKEYCacheHorizon
-		if zoneState.RRSIGCacheHorizon.After(horizon) {
-			horizon = zoneState.RRSIGCacheHorizon
-		}
 	}
 
 	oldForceResign := zoneState.ForceResign
@@ -1246,6 +1322,8 @@ func (rm *RolloverManager) adoptParallelPair(domain string, zoneState *statepkg.
 			Started:          time.Now().UTC(),
 			PhaseFirstSigned: firstServed,
 			PhaseHorizon:     horizon,
+			DSAddPushedAt:    parallelDS.PushedAt,
+			AdoptedParallel:  true,
 			Action: fmt.Sprintf("The zone's existing %s pair is now its primary pair and both algorithms keep signing; "+
 				"once the DS for %s KSK %d is at every parent server run: sigillum-signer rollover complete %s",
 				newAlgorithm, newAlgorithm, newKSKState.ID, domain),
@@ -1254,6 +1332,7 @@ func (rm *RolloverManager) adoptParallelPair(domain string, zoneState *statepkg.
 		zoneState.ZSK = newZSKState
 		zoneState.ParallelKSK = nil
 		zoneState.ParallelZSK = nil
+		zoneState.ParallelDS = statepkg.ParallelDSState{}
 		zoneState.ForceResign = true
 	})
 
@@ -1265,6 +1344,7 @@ func (rm *RolloverManager) adoptParallelPair(domain string, zoneState *statepkg.
 				zoneState.ZSK = oldZSKState
 				zoneState.ParallelKSK = newKSKState
 				zoneState.ParallelZSK = newZSKState
+				zoneState.ParallelDS = parallelDS
 				zoneState.Rollover = nil
 				zoneState.ForceResign = oldForceResign
 			})
@@ -1277,6 +1357,129 @@ func (rm *RolloverManager) adoptParallelPair(domain string, zoneState *statepkg.
 		return err
 	}
 	return rm.activateRecorded(domain, keyGen, "zsk", newZSKState.ID)
+}
+
+// withheldReason renders why a parallel DS is withheld for a message.
+func withheldReason(p statepkg.ParallelDSState) string {
+	if p.WithheldReason == "" {
+		return "no reason recorded"
+	}
+	return p.WithheldReason
+}
+
+// CancelAlgorithmRollover undoes an algorithm rollover that has not begun
+// removing the old DS (algo_ds_add_wait, algo_ds_propagation_wait) and
+// restores the configuration the zone had before it. restoredParallel reports
+// which of the two that was.
+//
+// In those phases the zone is signed by two complete pairs and the parent may
+// hold a DS for either, which is exactly the state of permanent parallel
+// signing with the roles reversed. Cancelling therefore changes no record a
+// resolver can see: the old pair becomes the zone's pair again (state and
+// live slots) and the new pair becomes its permanent parallel pair, keeping
+// the propagation horizon and the registrar's DS marker it had as the
+// rollover's new pair.
+//
+// A rollover that had adopted the zone's parallel pair ends there: the zone
+// is dual-signed as before. Any other rollover generated the new pair, so the
+// same transaction starts that pair's removal, which takes its DS off the
+// parent (if it ever got there) and waits out the parent DS TTL before the
+// keys leave the zone (CheckParallelRollover).
+//
+// From algo_old_ds_removal_wait on the old DS may already be gone, and
+// reversing that is a rollover of its own: such a rollover is completed and
+// then reversed. A zone that kept its parallel pair through a rollover to a
+// third algorithm has no free slot for the new pair and is refused as well.
+func (rm *RolloverManager) CancelAlgorithmRollover(domain string) (restoredParallel bool, err error) {
+	zoneState := rm.state.GetZone(domain)
+	if zoneState == nil {
+		return false, fmt.Errorf("zone %s not found", domain)
+	}
+	r := zoneState.Rollover
+	if r == nil {
+		return false, fmt.Errorf("no rollover in progress")
+	}
+	if r.Type != "algorithm" {
+		return false, fmt.Errorf("only an algorithm rollover can be cancelled; the current rollover is of type %q", r.Type)
+	}
+	if r.State != statepkg.AlgoRolloverStateDSAddWait && r.State != statepkg.AlgoRolloverStateDSPropagation {
+		return false, fmt.Errorf("the rollover is in phase %s: the old DS is being removed or is gone, so it can no longer be cancelled; let it finish, then reverse it with `sigillum-signer rollover algorithm %s %s`",
+			r.State, domain, r.OldAlgorithm)
+	}
+	if zoneState.KSK == nil || zoneState.ZSK == nil {
+		return false, fmt.Errorf("zone %s has no usable keys", domain)
+	}
+	if zoneState.ParallelKSK != nil || zoneState.ParallelZSK != nil {
+		return false, fmt.Errorf("zone %s also has a permanent parallel pair; cancelling would need that place for the %s pair. Finish the rollover and reverse it with `sigillum-signer rollover algorithm %s %s`",
+			domain, r.NewAlgorithm, domain, r.OldAlgorithm)
+	}
+	newKSKState, newZSKState := zoneState.KSK, zoneState.ZSK
+
+	slog.Info("[ROLLOVER] Cancelling algorithm rollover", "domain", domain,
+		"restored_algorithm", r.OldAlgorithm, "cancelled_algorithm", r.NewAlgorithm, "adopted_parallel", r.AdoptedParallel)
+
+	// The new pair moves from the live slots to its tag-named copies, where a
+	// parallel pair lives; the old pair comes back from its own.
+	if err := rm.BackupKey(domain, "ksk", newKSKState.ID); err != nil {
+		return false, fmt.Errorf("verifying the %s KSK before cancelling: %w", r.NewAlgorithm, err)
+	}
+	if err := rm.BackupKey(domain, "zsk", newZSKState.ID); err != nil {
+		return false, fmt.Errorf("verifying the %s ZSK before cancelling: %w", r.NewAlgorithm, err)
+	}
+	keyGen := rm.keyGen()
+	oldKSKState, err := keyGen.KeyStateByID(domain, "ksk", r.OldKeyID)
+	if err != nil {
+		return false, fmt.Errorf("loading the %s KSK to restore it: %w", r.OldAlgorithm, err)
+	}
+	oldZSKState, err := keyGen.KeyStateByID(domain, "zsk", r.OldZSKID)
+	if err != nil {
+		return false, fmt.Errorf("loading the %s ZSK to restore it: %w", r.OldAlgorithm, err)
+	}
+
+	record := *r
+	oldForceResign := zoneState.ForceResign
+	oldWarnings := append([]string(nil), zoneState.Warnings...)
+	var removal *statepkg.RolloverState
+	if !record.AdoptedParallel {
+		removal = parallelRemovalRecord(newKSKState, newZSKState)
+	}
+	rm.state.Mutate(func() {
+		zoneState.KSK = oldKSKState
+		zoneState.ZSK = oldZSKState
+		zoneState.ParallelKSK = newKSKState
+		zoneState.ParallelZSK = newZSKState
+		zoneState.ParallelDS = statepkg.ParallelDSState{SafeAfter: record.PhaseHorizon, PushedAt: record.DSAddPushedAt}
+		zoneState.Rollover = removal
+		zoneState.ForceResign = true
+		zoneState.ClearTransientWarnings()
+	})
+	metrics.RecordRolloverOperation(domain, "algorithm", "cancel")
+	if err := rm.state.Save(); err != nil {
+		if !fsutil.IsCommitted(err) {
+			rm.state.Mutate(func() {
+				zoneState.KSK = newKSKState
+				zoneState.ZSK = newZSKState
+				zoneState.ParallelKSK = nil
+				zoneState.ParallelZSK = nil
+				zoneState.ParallelDS = statepkg.ParallelDSState{}
+				zoneState.Rollover = &record
+				zoneState.ForceResign = oldForceResign
+				zoneState.Warnings = oldWarnings
+			})
+			return false, fmt.Errorf("saving the cancelled rollover (no key was changed; the rollover is still in progress): %w", err)
+		}
+		slog.Warn("[ROLLOVER] cancelled rollover saved but its durability across power loss is uncertain", "domain", domain, "error", err)
+	}
+
+	// From here the cancellation is on record; a failure to switch a live
+	// slot back is repaired by the next signing run, as the error says.
+	if err := rm.activateRecorded(domain, keyGen, "ksk", oldKSKState.ID); err != nil {
+		return record.AdoptedParallel, fmt.Errorf("the rollover is cancelled, but %w", err)
+	}
+	if err := rm.activateRecorded(domain, keyGen, "zsk", oldZSKState.ID); err != nil {
+		return record.AdoptedParallel, fmt.Errorf("the rollover is cancelled, but %w", err)
+	}
+	return record.AdoptedParallel, nil
 }
 
 // CompleteAlgorithmRollover moves an algorithm rollover from

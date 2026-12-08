@@ -24,6 +24,14 @@ import (
 // zone warning so `status` stops reporting the zone healthy (R-004, R-032).
 var ErrRegistrarDSEmpty = errors.New("registrar left zone with zero DS at parent (restore failed after clear)")
 
+// ErrDSRejected matches (errors.Is) an AddDS failure in which the registrar
+// answered and refused the submitted record itself, as a registrar that does
+// not know a DNSSEC algorithm does. It is distinct from a failure to reach
+// the registrar or to authenticate: retrying the same record will not help,
+// and nothing at the registrar changed. An adapter that cannot tell the two
+// apart never returns it.
+var ErrDSRejected = errors.New("registrar rejected the DS record")
+
 // Registrar is the minimal contract a registrar adapter must satisfy so the
 // signer can manage DS records on its behalf.
 type Registrar interface {
@@ -98,7 +106,8 @@ func IncludesOldDS(r *statepkg.RolloverState) bool {
 
 // BuildDSSet computes the DS record set the registrar should hold for a zone
 // in its CURRENT rollover phase (see IncludesOldDS): the active KSK always,
-// plus the old KSK while its DS must remain at the parent.
+// plus the old KSK while its DS must remain at the parent, plus the permanent
+// parallel KSK when its DS belongs there (ZoneState.ParallelDSDesired).
 func BuildDSSet(cfg *config.Config, state *statepkg.State, domain string) ([]*dns.DS, error) {
 	zoneState := state.GetZone(domain)
 	if zoneState == nil {
@@ -133,9 +142,13 @@ func BuildDSSet(cfg *config.Config, state *statepkg.State, domain string) ([]*dn
 	appendDS(ksk)
 
 	// A permanent parallel KSK is an independent trust path, not rollover
-	// debris. Its DS therefore remains in every desired steady-state set.
-	parallelBeingRemoved := zoneState.Rollover != nil && zoneState.Rollover.Type == "parallel"
-	if zoneState.ParallelKSK != nil && !parallelBeingRemoved {
+	// debris: once its keys and signatures have propagated its DS stays in
+	// every desired steady-state set. It is left out before that, while the
+	// pair is being removed, and whenever the DS is withheld (the operator's
+	// decision, or a registrar that refused the record) — a zone may remain
+	// dual-signed with no DS for its second algorithm.
+	parallelDS := zoneState.ParallelDSDesired(time.Now())
+	if parallelDS {
 		parallelKSK, err := keyGen.LoadPublicKeyByID(domain, "ksk", zoneState.ParallelKSK.ID)
 		if err != nil {
 			return nil, fmt.Errorf("loading permanent parallel KSK %d: %w", zoneState.ParallelKSK.ID, err)
@@ -148,7 +161,11 @@ func BuildDSSet(cfg *config.Config, state *statepkg.State, domain string) ([]*dn
 	// mid-transition can validate either chain. Once the phase authorizes
 	// old-DS removal the set is new-only, so neither automation nor an
 	// explicit `registrar push` re-adds the old DS (RDAYBLUEX-007).
-	if IncludesOldDS(zoneState.Rollover) {
+	// A KSK rollover of the parallel pair moves a DS only when that pair's DS
+	// belongs at the parent at all.
+	parallelKSKRollover := zoneState.Rollover != nil && zoneState.Rollover.Type == "ksk" &&
+		zoneState.Rollover.RolloverKeySet() == statepkg.KeySetParallel
+	if IncludesOldDS(zoneState.Rollover) && (!parallelKSKRollover || parallelDS) {
 		oldKSK, err := keyGen.LoadPublicKeyByID(domain, "ksk", zoneState.Rollover.OldKeyID)
 		if err != nil {
 			// The old KSK's DS MUST stay at the parent until `rollover complete`.
@@ -164,6 +181,24 @@ func BuildDSSet(cfg *config.Config, state *statepkg.State, domain string) ([]*dn
 	}
 
 	return out, nil
+}
+
+// BuildParallelDS returns the DS record of the zone's permanent parallel KSK,
+// whether or not it currently belongs in the desired set. Registrar automation
+// submits it on its own before it relies on it (see ZoneState.ParallelDS).
+func BuildParallelDS(cfg *config.Config, state *statepkg.State, domain string) (*dns.DS, error) {
+	zoneState := state.GetZone(domain)
+	if zoneState == nil {
+		return nil, fmt.Errorf("zone %s not managed", domain)
+	}
+	if zoneState.ParallelKSK == nil {
+		return nil, fmt.Errorf("zone %s has no permanent parallel KSK", domain)
+	}
+	parallelKSK, err := signerpkg.NewKeyGenerator(cfg).LoadPublicKeyByID(domain, "ksk", zoneState.ParallelKSK.ID)
+	if err != nil {
+		return nil, fmt.Errorf("loading permanent parallel KSK %d: %w", zoneState.ParallelKSK.ID, err)
+	}
+	return parallelKSK.ToDS(cfg.Registrar.DigestType()), nil
 }
 
 // dsKey returns a comparable key for a DS record (independent of field order

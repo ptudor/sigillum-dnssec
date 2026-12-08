@@ -3,6 +3,7 @@ package registrar
 import (
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -591,5 +592,56 @@ func TestParseDynadotUint8(t *testing.T) {
 		if !tc.wantErr && got != tc.want {
 			t.Errorf("parseDynadotUint8(%q) = %d, want %d", tc.in, got, tc.want)
 		}
+	}
+}
+
+// A registrar that answers a DS submission by refusing the request itself
+// (400 or 422 from Dynadot, also when reported in the envelope under HTTP
+// 200) has rejected the record: retrying will not help and nothing changed.
+// Callers recognise that with ErrDSRejected and treat an optional DS — the
+// permanent parallel one — as withheld. Credentials, rate limits, server
+// faults and refusals of anything but a submission are not that.
+func TestDynadotAddDS_RejectedRecordIsRecognisable(t *testing.T) {
+	cases := []struct {
+		name     string
+		status   int
+		body     string
+		rejected bool
+	}{
+		{"bad request", http.StatusBadRequest, `{"code":400,"message":"Bad Request","error":{"description":"algorithm 18 is not supported"}}`, true},
+		{"unprocessable", http.StatusUnprocessableEntity, `{"code":422,"message":"Unprocessable Entity"}`, true},
+		{"refusal in the envelope", http.StatusOK, `{"code":400,"message":"Bad Request","error":{"description":"unknown algorithm"}}`, true},
+		{"unauthorized", http.StatusUnauthorized, `{"code":401,"message":"Unauthorized"}`, false},
+		{"forbidden", http.StatusForbidden, `{"code":403,"message":"Forbidden"}`, false},
+		{"rate limited", http.StatusTooManyRequests, `{"code":429,"message":"Too Many Requests"}`, false},
+		{"server fault", http.StatusInternalServerError, `{"code":500,"message":"down"}`, false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.Header().Set("Content-Type", "application/json")
+				w.WriteHeader(tc.status)
+				io.WriteString(w, tc.body)
+			}))
+			defer srv.Close()
+			c := &DynadotClient{apiKey: "k", apiSecret: "s", baseURL: srv.URL, http: srv.Client()}
+
+			err := c.AddDS(context.Background(), "example.com", []*dns.DS{mkDS(4711, 18, 2, "AB")})
+			if err == nil {
+				t.Fatal("AddDS succeeded against a failing registrar")
+			}
+			if got := errors.Is(err, ErrDSRejected); got != tc.rejected {
+				t.Fatalf("errors.Is(err, ErrDSRejected) = %v, want %v (error: %v)", got, tc.rejected, err)
+			}
+			// The registrar's own words still reach the operator.
+			if tc.status != http.StatusOK && !strings.Contains(err.Error(), fmt.Sprintf("HTTP %d", tc.status)) {
+				t.Errorf("error %q does not name the HTTP status", err)
+			}
+
+			// A refused read or delete is never a rejected record.
+			if _, err := c.GetDS(context.Background(), "example.com"); err == nil || errors.Is(err, ErrDSRejected) {
+				t.Fatalf("GetDS error = %v, want a failure that is not ErrDSRejected", err)
+			}
+		})
 	}
 }

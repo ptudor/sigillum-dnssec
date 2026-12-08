@@ -328,7 +328,7 @@ func dashboardHandler(w http.ResponseWriter, r *http.Request, cfg *config.Config
 			}
 			if zone.ParallelKSK != nil {
 				if ksk, err := keyGen.LoadPublicKeyByID(domain, "ksk", zone.ParallelKSK.ID); err == nil {
-					records = append(records, signerpkg.FormatDSRecordsFromKey(domain, ksk))
+					records = append(records, ";; Permanent parallel KSK. "+zone.ParallelDS.note(zone.ParallelKSK.Algorithm)+"\n"+signerpkg.FormatDSRecordsFromKey(domain, ksk))
 				}
 			}
 			dsRecords[domain] = strings.Join(records, "\n\n")
@@ -417,7 +417,7 @@ func apiZoneHandler(w http.ResponseWriter, r *http.Request, cfg *config.Config, 
 		}
 		if zoneState.ParallelKSK != nil {
 			if ksk, err := keyGen.LoadPublicKeyByID(domain, "ksk", zoneState.ParallelKSK.ID); err == nil {
-				records = append(records, signerpkg.FormatDSRecordsFromKey(domain, ksk))
+				records = append(records, ";; Permanent parallel KSK. "+parallelDSNote(zoneState)+"\n"+signerpkg.FormatDSRecordsFromKey(domain, ksk))
 			}
 		}
 		response.DSRecords = strings.Join(records, "\n\n")

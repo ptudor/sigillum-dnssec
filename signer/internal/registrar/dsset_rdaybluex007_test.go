@@ -178,9 +178,29 @@ func TestBuildDSSet_PermanentParallelAndTargetedKSKRollover(t *testing.T) {
 		}
 		return out
 	}
+	primaryOnly := func(when string) {
+		t.Helper()
+		if got := tags(); len(got) != 1 || !got[primaryTag] {
+			t.Fatalf("%s: DS set = %v, want only primary tag %d", when, got, primaryTag)
+		}
+	}
+	// The parallel DS is in no desired set before the pair's keys and
+	// signatures have propagated: neither `registrar push` nor automation may
+	// publish it early, and `registrar verify` must not call its absence drift.
+	primaryOnly("pair not confirmed served yet")
+	state.Mutate(func() { zs.ParallelDS.SafeAfter = time.Now().Add(time.Hour) })
+	primaryOnly("before the propagation horizon")
+
+	state.Mutate(func() { zs.ParallelDS.SafeAfter = time.Now().Add(-time.Second) })
 	if got := tags(); len(got) != 2 || !got[primaryTag] || !got[parallelTag] {
 		t.Fatalf("parallel steady-state DS set = %v, want primary %d and parallel %d", got, primaryTag, parallelTag)
 	}
+
+	// Withheld — by the operator, or because the registrar refused the
+	// record — it is out again, and the zone is in sync without it.
+	state.Mutate(func() { zs.ParallelDS.Withheld = true })
+	primaryOnly("withheld")
+	state.Mutate(func() { zs.ParallelDS.Withheld = false })
 
 	if err := rm.StartKSKRolloverFor(domain, statepkg.KeySetParallel); err != nil {
 		t.Fatal(err)
@@ -189,6 +209,11 @@ func TestBuildDSSet_PermanentParallelAndTargetedKSKRollover(t *testing.T) {
 	if got := tags(); len(got) != 3 || !got[primaryTag] || !got[parallelTag] || !got[newParallelTag] {
 		t.Fatalf("parallel KSK rollover DS set = %v, want primary plus old/new parallel tags", got)
 	}
+	// A KSK rollover of a pair whose DS is withheld moves no DS at all: not
+	// the new key's, and not the old key's either.
+	state.Mutate(func() { zs.ParallelDS.Withheld = true })
+	primaryOnly("parallel KSK rollover with the DS withheld")
+	state.Mutate(func() { zs.ParallelDS.Withheld = false })
 
 	// Once the operator explicitly starts parallel removal, reconciliation
 	// must become primary-only while both parallel keys still sign. Otherwise
@@ -249,6 +274,7 @@ func TestBuildDSSet_AlgorithmRolloverAdoptingParallelPair(t *testing.T) {
 			t.Fatalf("%s: DS set = %v, want ED25519 tag %d and MLDSA44 tag %d", phase, got, classicalTag, pqTag)
 		}
 	}
+	state.Mutate(func() { zs.ParallelDS.SafeAfter = time.Now().Add(-time.Second) })
 	both("steady state")
 
 	if err := rm.StartAlgorithmRollover(domain, "MLDSA44"); err != nil {

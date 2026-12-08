@@ -522,6 +522,31 @@ func (kg *KeyGenerator) RecoverKeyState(domain string, isKSK bool) (*statepkg.Ke
 	return state, nil
 }
 
+// KeyStateByID reconstructs the state record of a key generation from its
+// tag-named pair: the identity from the key itself, the creation time from the
+// key file (its "; Created:" comment, else its modification time), and the
+// lifetime from the current configuration. A rollover record names its old
+// generation by tag only, so this is how a cancelled rollover restores it.
+// Both halves must verify.
+func (kg *KeyGenerator) KeyStateByID(domain, keyType string, keyID uint16) (*statepkg.KeyState, error) {
+	dnskey, _, err := kg.LoadKeyPairByID(domain, keyType, keyID)
+	if err != nil {
+		return nil, err
+	}
+	lifetime := kg.cfg.GetZoneZSKLifetime(domain)
+	if keyType == "ksk" {
+		lifetime = kg.cfg.GetZoneKSKLifetime(domain)
+	}
+	created := kg.parseKeyFileCreatedDate(kg.taggedBase(domain, keyType, keyID) + ".key")
+	return &statepkg.KeyState{
+		ID:          dnskey.KeyTag(),
+		Algorithm:   AlgorithmName(dnskey.Algorithm),
+		Created:     created,
+		Expires:     created.Add(lifetime),
+		RolloverDue: created.Add(time.Duration(float64(lifetime) * 0.75)),
+	}, nil
+}
+
 // parseKeyFileCreatedDate extracts the creation timestamp from a key file's
 // comment header. Returns the file's mtime as fallback if parsing fails.
 func (kg *KeyGenerator) parseKeyFileCreatedDate(keyFile string) time.Time {

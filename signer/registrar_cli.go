@@ -165,17 +165,38 @@ func RunRegistrarPush(cmd *cobra.Command, args []string) error {
 	}
 	defer unlock()
 
+	ctx, cancel := registrarContext()
+	defer cancel()
+
+	// A parallel DS the registrar has not accepted yet goes first and alone:
+	// refused, it is recorded as withheld and the push carries on without it.
+	leaveOut := settleParallelDS(ctx, cfg, state, domain, reg, func(msg string) {
+		fmt.Fprintf(os.Stderr, "warning: %s\n", msg)
+	})
+	if zs := state.GetZone(domain); zs != nil && zs.ParallelDS.Withheld && zs.HasParallelSigning() {
+		fmt.Printf("The %s DS is withheld (%s); the zone stays signed by both algorithms without it.\n",
+			zs.ParallelKSK.Algorithm, zs.ParallelDS.WithheldReason)
+	}
+
 	want, err := registrar.BuildDSSet(cfg, state, domain)
 	if err != nil {
 		return fmt.Errorf("building expected DS set: %w", err)
 	}
-
-	ctx, cancel := registrarContext()
-	defer cancel()
+	want = withoutDS(want, leaveOut)
 
 	have, err := reg.GetDS(ctx, domain)
 	if err != nil {
 		return fmt.Errorf("registrar get_dnssec: %w", err)
+	}
+	// The first read-back in settleParallelDS may itself have failed. If this
+	// read succeeds and proves that the uncertain submission is already at the
+	// registrar, retain it in the exact set. Otherwise it would look like an
+	// unwanted extra below and ReplaceDS would delete a valid trust path.
+	if leaveOut != nil && confirmParallelDSReadback(state, domain, leaveOut, have) {
+		want = appendDSIfMissing(want, leaveOut)
+		leaveOut = nil
+		slog.Info("[REGISTRAR] retaining parallel DS confirmed by read-back",
+			"domain", domain, "registrar", reg.Name())
 	}
 
 	missing, extra := registrar.CompareDSSets(want, have)
@@ -318,6 +339,134 @@ func printJSON(v any) error {
 	return nil
 }
 
+// settleParallelDS submits the DS of a permanent parallel KSK on its own,
+// before any DS set that would contain it is sent, whenever that DS is wanted
+// at the parent and the registrar has not accepted it yet. The parallel DS is
+// the one record a registrar may well refuse (an algorithm it does not know),
+// and it is never required: the zone validates through its primary DS either
+// way. Submitted inside a larger set, a refusal would fail the whole update —
+// and with it the KSK rollover or DS removal that update belonged to.
+//
+//   - Accepted: recorded (ParallelDS.PushedAt); later sets include it.
+//   - Refused (registrar.ErrDSRejected): recorded as withheld with the
+//     registrar's words. The zone stays dual-signed, nothing retries, and
+//     `parallel ds <zone> publish` asks again once the registrar has caught up.
+//   - Any other failure: the returned record must be left out of this
+//     operation's set, and automation tries again on a later cycle.
+func settleParallelDS(ctx context.Context, cfg *config.Config, state *statepkg.State, domain string, reg registrar.Registrar, warn func(string)) (leaveOut *dns.DS) {
+	zs := state.GetZone(domain)
+	now := time.Now().UTC()
+	if zs == nil || !zs.ParallelDSDesired(now) || !zs.ParallelDS.PushedAt.IsZero() {
+		return nil
+	}
+	ds, err := registrar.BuildParallelDS(cfg, state, domain)
+	if err != nil {
+		warn(fmt.Sprintf("registrar could not be given the parallel DS: %v", err))
+		return nil
+	}
+	algorithm := signerpkg.AlgorithmName(ds.Algorithm)
+	err = reg.AddDS(ctx, domain, []*dns.DS{ds})
+	switch {
+	case err == nil:
+		state.UpdateZone(domain, func(z *statepkg.ZoneState) { z.ParallelDS.PushedAt = now })
+		slog.Info("[REGISTRAR] parallel DS published", "domain", domain, "registrar", reg.Name(), "key_tag", ds.KeyTag, "algorithm", algorithm)
+	case errors.Is(err, registrar.ErrDSRejected):
+		reason := fmt.Sprintf("%s refused the %s DS on %s: %v", reg.Name(), algorithm, now.Format("2006-01-02"), err)
+		state.UpdateZone(domain, func(z *statepkg.ZoneState) {
+			z.ParallelDS.Withheld = true
+			z.ParallelDS.WithheldReason = reason
+		})
+		slog.Warn("[REGISTRAR] the registrar refused the parallel DS; the zone stays signed by both algorithms without it",
+			"domain", domain, "registrar", reg.Name(), "key_tag", ds.KeyTag, "algorithm", algorithm,
+			"retry", fmt.Sprintf("sigillum-signer parallel ds %s publish", domain), "error", err)
+	default:
+		// A timeout or broken response can hide a successful PUT. Reconcile it
+		// before deciding to omit the optional record: omitting a DS that is
+		// already present is safe for additive updates but a later exact-set
+		// replacement would otherwise delete it.
+		have, readErr := reg.GetDS(ctx, domain)
+		if readErr == nil && confirmParallelDSReadback(state, domain, ds, have) {
+			slog.Warn("[REGISTRAR] parallel DS submission failed but read-back confirms it is present",
+				"domain", domain, "registrar", reg.Name(), "key_tag", ds.KeyTag,
+				"algorithm", algorithm, "submission_error", err)
+			return nil
+		}
+		// Not recognisably a refusal, so it is tried again. A registrar that
+		// answers an algorithm it does not know with something else than a
+		// refusal ends up here on every cycle: the warning names the way out.
+		readback := ""
+		if readErr != nil {
+			readback = fmt.Sprintf("; its presence could not be checked: %v", readErr)
+		}
+		warn(fmt.Sprintf("registrar could not publish the parallel %s DS (it is left out of this update and retried later; if the registrar does not accept the algorithm, run `sigillum-signer parallel ds %s withhold`): %v%s",
+			algorithm, domain, err, readback))
+		return ds
+	}
+	if err := persistState(state); err != nil {
+		slog.Error("[REGISTRAR] failed to persist the parallel DS state", "domain", domain, "error", err)
+	}
+	return nil
+}
+
+// withoutDS returns set without the given record.
+func withoutDS(set []*dns.DS, drop *dns.DS) []*dns.DS {
+	if drop == nil {
+		return set
+	}
+	out := set[:0:0]
+	for _, ds := range set {
+		if sameDS(ds, drop) {
+			continue
+		}
+		out = append(out, ds)
+	}
+	return out
+}
+
+func sameDS(a, b *dns.DS) bool {
+	return a != nil && b != nil && a.KeyTag == b.KeyTag && a.Algorithm == b.Algorithm &&
+		a.DigestType == b.DigestType && strings.EqualFold(a.Digest, b.Digest)
+}
+
+func containsDS(set []*dns.DS, want *dns.DS) bool {
+	for _, ds := range set {
+		if sameDS(ds, want) {
+			return true
+		}
+	}
+	return false
+}
+
+func appendDSIfMissing(set []*dns.DS, ds *dns.DS) []*dns.DS {
+	if ds == nil || containsDS(set, ds) {
+		return set
+	}
+	return append(set, ds)
+}
+
+// confirmParallelDSReadback records that the optional DS exists even when its
+// immediately preceding PUT returned an uncertain error. A successful GET is
+// stronger evidence than the failed response and prevents endless retries.
+func confirmParallelDSReadback(state *statepkg.State, domain string, ds *dns.DS, have []*dns.DS) bool {
+	if !containsDS(have, ds) {
+		return false
+	}
+	changed := false
+	state.UpdateZone(domain, func(z *statepkg.ZoneState) {
+		if z.ParallelDS.PushedAt.IsZero() {
+			z.ParallelDS.PushedAt = time.Now().UTC()
+			changed = true
+		}
+	})
+	if changed {
+		if err := persistState(state); err != nil {
+			slog.Error("[REGISTRAR] failed to persist parallel DS confirmed by read-back",
+				"domain", domain, "error", err)
+		}
+	}
+	return true
+}
+
 // MaybeAutoPublishDS is called from runAdd / runRollover* commands when the
 // operator has enabled auto_publish on the configured registrar. Failures
 // are surfaced to the user as warnings but never turned into command errors
@@ -352,6 +501,14 @@ func (p dsAutoPublisher) PublishDS(domain, op string) (bool, error) {
 //     signatures have propagated; the new-algorithm DS is added (RM51X-001).
 //   - signerpkg.OpRolloverOldDSRemoval: a KSK or algorithm rollover may now
 //     drop the old DS; the new-only set is installed with ReplaceDS.
+//   - signerpkg.OpParallelDSRemoval: a permanent parallel pair is being
+//     removed; the set without its DS is installed with ReplaceDS.
+//   - signerpkg.OpParallelDSAdd: a permanent parallel pair has propagated;
+//     its DS is offered to the registrar and nothing else is sent.
+//
+// Before any of them, a wanted parallel DS the registrar has not accepted yet
+// is submitted on its own (settleParallelDS), so that a refusal of that one
+// optional record cannot fail the update.
 //
 // published reports whether an update was performed (false: no registrar,
 // or auto_publish off). Failures are recorded as zone warnings (a zero-DS
@@ -380,21 +537,43 @@ func autoPublishDS(cfg *config.Config, state *statepkg.State, domain, op string,
 		return false, nil
 	}
 
-	want, err := registrar.BuildDSSet(cfg, state, domain)
-	if err != nil {
-		msg := fmt.Sprintf("registrar auto-publish failed: cannot build DS set: %v", err)
-		warn(msg)
-		return false, err
-	}
-
 	ctx, cancel := registrarContext()
 	defer cancel()
+
+	leaveOut := settleParallelDS(ctx, cfg, state, domain, reg, warn)
+	if op == signerpkg.OpParallelDSAdd {
+		if leaveOut != nil {
+			return false, fmt.Errorf("the registrar could not be given the parallel DS")
+		}
+		zs := state.GetZone(domain)
+		return zs != nil && !zs.ParallelDS.PushedAt.IsZero(), nil
+	}
 
 	zs := state.GetZone(domain)
 	var rollover *statepkg.RolloverState
 	if zs != nil {
 		rollover = zs.Rollover
 	}
+	// A KSK rollover of the parallel pair moves a DS only when that pair's DS
+	// belongs at the parent. When it does not, the wanted set is the same
+	// before, during and after the rollover, and replacing the registrar's
+	// set would clear and restore the primary DS for nothing.
+	if rollover != nil && rollover.Type == "ksk" && rollover.RolloverKeySet() == statepkg.KeySetParallel &&
+		!zs.ParallelDSDesired(time.Now().UTC()) {
+		switch op {
+		case "rollover_start", "rollover_complete", signerpkg.OpRolloverOldDSRemoval:
+			slog.Info("[REGISTRAR] nothing to publish: the parallel pair's DS is not wanted at the parent", "domain", domain, "registrar", reg.Name(), "op", op)
+			return false, nil
+		}
+	}
+
+	want, err := registrar.BuildDSSet(cfg, state, domain)
+	if err != nil {
+		msg := fmt.Sprintf("registrar auto-publish failed: cannot build DS set: %v", err)
+		warn(msg)
+		return false, err
+	}
+	want = withoutDS(want, leaveOut)
 	replace := false
 	switch op {
 	case "add", "rollover_start", signerpkg.OpRolloverNewDSAdd:
@@ -422,6 +601,26 @@ func autoPublishDS(cfg *config.Config, state *statepkg.State, domain, op string,
 			fmt.Fprintf(os.Stderr, "warning: %s; skipping\n", err)
 		}
 		return false, err
+	}
+
+	// A transient optional-DS failure is harmless to an additive update. An
+	// exact-set replacement is different: if that DS is already present,
+	// omitting it would delete a working trust path. Read the registrar before
+	// any destructive operation, retain a confirmed record, and defer the
+	// replacement if its presence cannot be determined safely.
+	if replace && leaveOut != nil {
+		have, err := reg.GetDS(ctx, domain)
+		if err != nil {
+			err = fmt.Errorf("cannot verify the parallel DS before an exact-set replacement: %w", err)
+			warn(fmt.Sprintf("registrar auto-publish deferred rather than risk removing the parallel DS: %v", err))
+			return false, err
+		}
+		if confirmParallelDSReadback(state, domain, leaveOut, have) {
+			want = appendDSIfMissing(want, leaveOut)
+			leaveOut = nil
+			slog.Info("[REGISTRAR] retaining parallel DS confirmed by read-back before replacement",
+				"domain", domain, "registrar", reg.Name(), "op", op)
+		}
 	}
 
 	if !replace {

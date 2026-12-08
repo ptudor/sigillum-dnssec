@@ -25,6 +25,20 @@ today and how to use it.
   generating keys and retires the classical one by the ordinary algorithm
   rollover, which removes the classical DS only after `rollover complete` has
   seen the ML-DSA-44 DS at every parent server.
+- Signer: the DS of a permanent second pair is optional and handled as such.
+  It is left out of the set wanted at the parent until the pair's keys and
+  signatures have propagated, so `registrar push` cannot publish it early and
+  `registrar verify` does not report it missing. Registrar automation then
+  offers it once. A registrar that refuses the record (an algorithm it does
+  not know) leaves it recorded as withheld: the zone keeps both signatures and
+  stays healthy, and other DS updates proceed without it. `parallel ds <zone>
+  [publish|withhold]` shows and changes that, and status output reports it as
+  `parallel_ds`.
+- Signer: `rollover cancel <zone>` undoes an algorithm rollover that has not
+  begun removing the old DS. The old pair is the zone's pair again; a pair the
+  rollover generated is retired after its DS is known to be gone for one
+  parent DS TTL, and a pair it had adopted from parallel signing becomes the
+  parallel pair again.
 - Validator: algorithm 18 is verified from the DS record to the answer. For a
   zone whose DS RRset names it, the result carries a `post_quantum` object (on
   the zone and on `record_validation`) saying whether the zone and the answer

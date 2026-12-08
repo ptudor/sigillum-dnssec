@@ -29,13 +29,18 @@ import (
 // re-adds the old DS in a removal/retirement phase.
 
 // wellBehavedRegistrar stores DS records by key tag; PUT upserts, DELETE
-// wipes, GET lists. failPuts makes every PUT fail with 500.
+// wipes, GET lists. failPuts makes every PUT fail with 500. refuseAlgorithm
+// makes it refuse a DS of that algorithm with 400, as a registrar that does
+// not know the algorithm would; faultAlgorithm answers such a DS with 500.
 type wellBehavedRegistrar struct {
-	mu       sync.Mutex
-	records  map[string]map[string]string
-	puts     int
-	deletes  int
-	failPuts bool
+	mu              sync.Mutex
+	records         map[string]map[string]string
+	puts            int
+	deletes         int
+	failPuts        bool
+	refuseAlgorithm string
+	faultAlgorithm  string
+	algorithmPuts   map[string]int
 }
 
 func (f *wellBehavedRegistrar) handler(w http.ResponseWriter, r *http.Request) {
@@ -53,6 +58,21 @@ func (f *wellBehavedRegistrar) handler(w http.ResponseWriter, r *http.Request) {
 		body, _ := io.ReadAll(r.Body)
 		var b map[string]any
 		_ = json.Unmarshal(body, &b)
+		algorithm := fmt.Sprintf("%v", b["algorithm"])
+		if f.algorithmPuts == nil {
+			f.algorithmPuts = map[string]int{}
+		}
+		f.algorithmPuts[algorithm]++
+		if f.refuseAlgorithm != "" && algorithm == f.refuseAlgorithm {
+			w.WriteHeader(http.StatusBadRequest)
+			io.WriteString(w, `{"code":400,"message":"Bad Request","error":{"description":"DNSSEC algorithm `+algorithm+` is not supported"}}`)
+			return
+		}
+		if f.faultAlgorithm != "" && algorithm == f.faultAlgorithm {
+			w.WriteHeader(http.StatusInternalServerError)
+			io.WriteString(w, `{"code":500,"message":"down"}`)
+			return
+		}
 		tag := fmt.Sprintf("%v", b["key_tag"])
 		f.records[tag] = map[string]string{
 			"algorithm": fmt.Sprintf("%v", b["algorithm"]), "digest_type": fmt.Sprintf("%v", b["digest_type"]), "digest": fmt.Sprintf("%v", b["digest"]),
