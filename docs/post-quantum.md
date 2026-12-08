@@ -161,21 +161,44 @@ and one complete parent DS TTL has elapsed; the single-signed generation is
 then published and confirmed before the transition ends. `--force` skips the
 parent check and is dangerous.
 
-Changing the primary algorithm rather than adding a permanent path still uses
-the conservative RFC 6781 algorithm rollover:
+### Dropping the classical pair
+
+`parallel disable` always retires the second pair. To keep ML-DSA-44 and
+retire the classical pair instead, roll the zone to the algorithm it already
+carries:
 
 ```sh
 sigillum-signer rollover algorithm example.com MLDSA44
 ```
 
-That temporary transition adds the new DS, removes the old DS and eventually
-retires the old keys. It is not the recommended production use of ML-DSA-44.
+On a zone whose parallel pair is ML-DSA-44 this generates no keys. The
+existing pair becomes the zone's pair, so a DS already published for it stays
+valid, and the classical pair is retired by the same RFC 6781 sequence as any
+algorithm rollover. `rollover complete` checks that the ML-DSA-44 DS is at
+every parent server; only then is the classical DS removed, and both
+algorithms keep signing until one parent DS TTL after it is gone. Without
+`--force`, the classical DS is not removed while it is the zone's only DS.
+
+Afterwards the zone is ML-DSA-44-only, with the consequences described under
+"Why ML-DSA-44-only remains a bad production default": most resolvers treat it
+as unsigned. A classical pair can be added back with
+`sigillum-signer parallel enable example.com ED25519`.
+
+### Changing the algorithm of a zone without a parallel pair
+
+The same command on a single-algorithm zone is the conservative RFC 6781
+algorithm rollover: it generates a new pair, adds the new DS, removes the old
+DS and eventually retires the old keys. Used with `MLDSA44` it also ends in an
+ML-DSA-44-only zone, which is not the recommended production use.
 
 Going back is the same command with a classical algorithm:
 
 ```sh
 sigillum-signer rollover algorithm example.com ED25519
 ```
+
+On a zone that has a parallel pair, `rollover algorithm` with a third
+algorithm replaces the primary pair and leaves the parallel pair in place.
 
 `add`, `parallel enable` and `rollover algorithm` print a short notice when the
 algorithm is `MLDSA44`, repeating the three costs above.

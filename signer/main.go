@@ -1738,6 +1738,11 @@ func runRolloverAlgorithm(cmd *cobra.Command, args []string) error {
 		return fmt.Errorf("domain %q is not managed", domain)
 	}
 
+	// Rolling to the algorithm of the zone's permanent parallel pair adopts
+	// that pair instead of generating keys; the instructions differ, because
+	// its DS may have been at the parent for a long time already.
+	adoptsParallelPair := zoneState.ParallelKSK != nil && zoneState.ParallelKSK.Algorithm == targetAlgorithm
+
 	rolloverMgr := signerpkg.NewRolloverManager(cfg, state)
 	if err := rolloverMgr.StartAlgorithmRollover(domain, targetAlgorithm); err != nil {
 		return fmt.Errorf("starting algorithm rollover: %w", err)
@@ -1774,6 +1779,23 @@ func runRolloverAlgorithm(cmd *cobra.Command, args []string) error {
 	fmt.Printf("Algorithm rollover started for %s.\n", domain)
 	fmt.Printf("Old algorithm: %s\n", state.GetZone(domain).Rollover.OldAlgorithm)
 	fmt.Printf("New algorithm: %s\n\n", targetAlgorithm)
+	if adoptsParallelPair {
+		oldAlgorithm := state.GetZone(domain).Rollover.OldAlgorithm
+		fmt.Printf("%s was the zone's permanent parallel pair. That pair is now the zone's primary pair; no keys were generated.\n", targetAlgorithm)
+		fmt.Printf("Both algorithms keep signing every RRset until the %s DS has left the parent and its TTL has passed.\n\n", oldAlgorithm)
+		fmt.Printf("The DS record for the %s KSK is:\n", targetAlgorithm)
+		fmt.Println()
+		fmt.Println(ds.String())
+		fmt.Println()
+		fmt.Printf("If it is already at every parent server, run: sigillum-signer rollover complete %s\n", domain)
+		fmt.Println("Otherwise publish it once `sigillum-signer status` reports that it may be published (with registrar automation it is added")
+		fmt.Println("automatically), then run that command. Without --force it checks every parent server and refuses while that DS is missing from")
+		fmt.Printf("any of them; the %s DS is removed only after that.\n", oldAlgorithm)
+		if !hookOK {
+			fmt.Println("The post-sign hook failed, so this generation is not confirmed served yet; the daemon re-runs the hook every cycle.")
+		}
+		return nil
+	}
 	fmt.Println("The new DS record for your registrar will be:")
 	fmt.Println()
 	fmt.Println(ds.String())

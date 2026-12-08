@@ -399,6 +399,16 @@ operator, and observed gone at every parent server) → one more DS TTL →
 for the new-key propagation) that survives restarts and cannot be shortened
 by a later TTL change.
 
+When the target algorithm is that of the zone's permanent parallel pair,
+`rollover algorithm` generates nothing: `adoptParallelPair` makes that pair
+the zone's pair (live slots, `KSK`/`ZSK` in state), records the former primary
+pair as the rollover's old generation and clears `ParallelKSK`/`ParallelZSK`.
+The phases above then retire the former primary pair. This is how a
+dual-signed zone drops its original algorithm; `parallel disable` only ever
+retires the second pair. If the generation confirmed served already carries
+the adopted keys, `phase_horizon` starts at the zone's remembered cache
+horizons instead of waiting for a new publication.
+
 The daemon will remind you (in status output) if a rollover needs you.
 
 ## Registrar API Integration (Optional)

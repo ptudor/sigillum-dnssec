@@ -395,6 +395,9 @@ sigillum-signer rollover start example.com --key-set parallel --config config.to
 
 # Safely remove the second pair later
 sigillum-signer parallel disable example.com --config config.toml
+
+# Or keep the second pair and retire the original one instead
+sigillum-signer rollover algorithm example.com MLDSA44 --config config.toml
 ```
 
 `parallel enable` stages and verifies both new keys before recording them,
@@ -412,6 +415,14 @@ parallel algorithm. Both algorithms keep signing until every parent server
 reports the DS absent and one parent DS TTL elapses. Only then are the parallel
 keys removed, and the transition completes after the single-signed generation
 is confirmed served. `--force` skips the parent check and is dangerous.
+
+`parallel disable` always retires the second pair. To retire the original pair
+and keep the second one, run `rollover algorithm` with the second pair's
+algorithm. No keys are generated: the existing pair becomes the zone's pair, a
+DS already published for it stays valid, and the original pair is retired by
+the ordinary algorithm rollover below. Without `--force`, `rollover complete`
+refuses until the remaining pair's DS is at every parent server, so the
+original DS is not removed while it is the zone's only DS.
 
 Dual signatures preserve compatibility, but ordinary DNSSEC validation accepts
 either valid path. A validator policy must require the post-quantum path when

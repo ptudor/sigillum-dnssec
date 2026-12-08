@@ -34,7 +34,7 @@ Web-based DNSSEC troubleshooting and validation tool with a polished UI — thin
 - `signer/internal/mldsa44` and `validator/internal/mldsa44` are identical copies (the modules are separate). Change one, copy it over the other; `make check-shared` (also run by `make test` and CI) fails when they differ.
 - The tests are anchored on the example in draft-westerbaan-dnssec-mldsa (reproduced byte for byte), a differential comparison with the library's own canonicalisation, and dnspython as an outside implementation (`SIGILLUM_MLDSA_INTEROP=1`, CI job `mldsa-interop`).
 - The validator's verdict still follows RFC 6840 §5.11 (any one valid path). `validator/internal/validator/pqpaths.go` adds the per-family analysis reported as `post_quantum`; it has its own work budget and never changes a verdict.
-- Permanent multi-algorithm signing is state, not a never-ending algorithm rollover: `ZoneState.ParallelKSK/ParallelZSK` name the tag-addressed second pair, ordinary KSK/ZSK rollovers select a `RolloverState.KeySet`, and signing/self-verification require both roles for every advertised algorithm.
+- Permanent multi-algorithm signing is state, not a never-ending algorithm rollover: `ZoneState.ParallelKSK/ParallelZSK` name the tag-addressed second pair, ordinary KSK/ZSK rollovers select a `RolloverState.KeySet`, and signing/self-verification require both roles for every advertised algorithm. `parallel disable` retires the second pair; `rollover algorithm` to the second pair's algorithm retires the first instead (`adoptParallelPair` promotes the existing pair into the live slots and runs the ordinary algorithm rollover, generating nothing).
 - DNSSEC queries advertise a 1232-byte EDNS payload size in both programs; large answers arrive over TCP.
 
 ## Common patterns

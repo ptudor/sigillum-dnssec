@@ -192,3 +192,65 @@ func TestMLDSA44_RolloverAlgorithmCLI(t *testing.T) {
 		t.Fatal("MLDSA44 is not among the supported algorithm names")
 	}
 }
+
+// On a zone already signed by ED25519 and a permanent parallel ML-DSA-44 pair,
+// `rollover algorithm <zone> MLDSA44` is how the classical pair is dropped:
+// the existing pair is adopted, the DS printed is the one `parallel enable`
+// printed, and the operator is not told to hold back a DS that may already be
+// at the parent.
+func TestMLDSA44_RolloverAlgorithmAdoptsParallelPairCLI(t *testing.T) {
+	dir, zonePath := mldsaCLIFixture(t, "ED25519")
+	var err error
+	_ = captureStdout(t, func() { err = runAdd(nil, []string{"pq.example", zonePath}) })
+	if err != nil {
+		t.Fatalf("add: %v", err)
+	}
+	_ = captureStdout(t, func() { err = runParallelEnable(nil, []string{"pq.example", "MLDSA44"}) })
+	if err != nil {
+		t.Fatalf("parallel enable: %v", err)
+	}
+	st, err := statepkg.LoadState(filepath.Join(dir, "state.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	before := st.GetZone("pq.example")
+	classicalKSK, pqKSK, pqZSK := before.KSK.ID, before.ParallelKSK.ID, before.ParallelZSK.ID
+
+	out := captureStdout(t, func() { err = runRolloverAlgorithm(nil, []string{"pq.example", "MLDSA44"}) })
+	if err != nil {
+		t.Fatalf("rollover algorithm to the parallel algorithm: %v\n%s", err, out)
+	}
+	for _, want := range []string{
+		mldsaAdvisoryMarker,
+		"Old algorithm: ED25519",
+		"New algorithm: MLDSA44",
+		"no keys were generated",
+		fmt.Sprintf("\tDS\t%d 18 2 ", pqKSK),
+		"If it is already at every parent server, run: sigillum-signer rollover complete pq.example",
+	} {
+		if !strings.Contains(out, want) {
+			t.Errorf("adoption output lacks %q:\n%s", want, out)
+		}
+	}
+	if strings.Contains(out, "Do NOT publish it yet") {
+		t.Errorf("adoption output tells the operator to hold back a DS that may already be published:\n%s", out)
+	}
+	if n := strings.Count(out, mldsaAdvisoryMarker); n != 1 {
+		t.Errorf("the advisory was printed %d times", n)
+	}
+
+	keys, sigs := signedAlgorithms(t, dir, "pq.example")
+	if keys[dns.ED25519] != 2 || keys[18] != 2 || sigs[dns.ED25519] == 0 || sigs[dns.ED25519] != sigs[18] {
+		t.Fatalf("zone during the rollover: DNSKEY algorithms %v, RRSIG algorithms %v", keys, sigs)
+	}
+	st, err = statepkg.LoadState(filepath.Join(dir, "state.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	zs := st.GetZone("pq.example")
+	if zs.HasParallelSigning() || zs.KSK.ID != pqKSK || zs.ZSK.ID != pqZSK ||
+		zs.Rollover == nil || zs.Rollover.Type != "algorithm" || zs.Rollover.OldKeyID != classicalKSK || zs.Rollover.NewKeyID != pqKSK {
+		t.Fatalf("state after adoption: KSK %+v ZSK %+v parallel %v rollover %+v", zs.KSK, zs.ZSK, zs.HasParallelSigning(), zs.Rollover)
+	}
+
+}

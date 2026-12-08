@@ -417,3 +417,244 @@ func TestPermanentParallelSigning_DisableWaitsForParentTTLAndPublication(t *test
 func keyTagString(tag uint16) string {
 	return fmt.Sprintf("%d", tag)
 }
+
+// parallelZone returns a signed zone whose primary pair is ED25519 and whose
+// permanent parallel pair is ML-DSA-44, with that dual-signed generation
+// confirmed served.
+func parallelZone(t *testing.T) (*semZone, *RolloverManager) {
+	t.Helper()
+	z := newSemZone(t, "nsec", baseZone+"www IN A 192.0.2.10\n")
+	rm := NewRolloverManager(z.cfg, z.state)
+	if err := rm.EnableParallelSigning(z.domain, "MLDSA44"); err != nil {
+		t.Fatalf("EnableParallelSigning: %v", err)
+	}
+	if err := z.signer.SignZone(z.domain); err != nil {
+		t.Fatalf("dual SignZone: %v", err)
+	}
+	return z, rm
+}
+
+// Dropping the classical pair of a permanently dual-signed zone is an
+// algorithm rollover to the algorithm the zone already carries. The existing
+// parallel pair becomes the zone's pair: no key is generated, so a DS already
+// published for it stays valid, and the classical pair is retired by the
+// ordinary RFC 6781 sequence while both keep signing.
+func TestPermanentParallelSigning_AlgorithmRolloverAdoptsParallelPair(t *testing.T) {
+	z, rm := parallelZone(t)
+	zs := z.state.GetZone(z.domain)
+	kg := NewKeyGenerator(z.cfg)
+	classicalKSK, classicalZSK := zs.KSK.ID, zs.ZSK.ID
+	pqKSK, pqZSK := zs.ParallelKSK.ID, zs.ParallelZSK.ID
+	pqKSKCreated := zs.ParallelKSK.Created
+	tagsBefore := len(kg.existingKeyTags(z.domain))
+
+	if err := rm.StartAlgorithmRollover(z.domain, "MLDSA44"); err != nil {
+		t.Fatalf("rolling to the zone's parallel algorithm: %v", err)
+	}
+	if got := len(kg.existingKeyTags(z.domain)); got != tagsBefore {
+		t.Fatalf("key generations on disk went from %d to %d: adopting the parallel pair must not mint keys", tagsBefore, got)
+	}
+	if zs.ParallelKSK != nil || zs.ParallelZSK != nil {
+		t.Fatalf("parallel pair still recorded after adoption: KSK %+v ZSK %+v", zs.ParallelKSK, zs.ParallelZSK)
+	}
+	if zs.KSK.ID != pqKSK || zs.ZSK.ID != pqZSK || zs.KSK.Algorithm != "MLDSA44" || zs.ZSK.Algorithm != "MLDSA44" {
+		t.Fatalf("zone pair after adoption = KSK %+v ZSK %+v, want the ML-DSA-44 pair %d/%d", zs.KSK, zs.ZSK, pqKSK, pqZSK)
+	}
+	if !zs.KSK.Created.Equal(pqKSKCreated) {
+		t.Fatalf("adopted KSK lost its lifetime: created %s, want %s", zs.KSK.Created, pqKSKCreated)
+	}
+	r := zs.Rollover
+	if r == nil || r.Type != "algorithm" || r.State != statepkg.AlgoRolloverStateDSAddWait ||
+		r.OldKeyID != classicalKSK || r.OldZSKID != classicalZSK || r.NewKeyID != pqKSK || r.NewZSKID != pqZSK ||
+		r.OldAlgorithm != "ED25519" || r.NewAlgorithm != "MLDSA44" {
+		t.Fatalf("rollover record after adoption = %+v", r)
+	}
+	if liveTag(t, kg, z.domain, "ksk") != pqKSK || liveTag(t, kg, z.domain, "zsk") != pqZSK {
+		t.Fatal("the live key slots must hold the adopted ML-DSA-44 pair")
+	}
+	// The classical pair is now loaded by tag: both halves must be there.
+	for role, tag := range map[string]uint16{"ksk": classicalKSK, "zsk": classicalZSK} {
+		if _, _, err := kg.LoadKeyPairByID(z.domain, role, tag); err != nil {
+			t.Fatalf("classical %s %d is not loadable by tag after adoption: %v", role, tag, err)
+		}
+	}
+	if _, err := statepkg.LoadState(z.cfg.StatePath()); err != nil {
+		t.Fatalf("persisted state after adoption does not load: %v", err)
+	}
+
+	// Nothing changes for resolvers yet: the same four keys sign everything.
+	if err := z.signer.SignZone(z.domain); err != nil {
+		t.Fatalf("signing during the rollover: %v", err)
+	}
+	records := parseSigned(t, z.outputPath(), z.domain)
+	assertAlgorithms(t, records, map[uint8]int{dns.ED25519: 2, 18: 2})
+	independentVerify(t, records, nil)
+	for _, rr := range records {
+		if key, ok := rr.(*dns.DNSKEY); ok {
+			switch key.KeyTag() {
+			case classicalKSK, classicalZSK, pqKSK, pqZSK:
+			default:
+				t.Fatalf("unexpected DNSKEY %d published during the rollover", key.KeyTag())
+			}
+		}
+	}
+
+	retireAlgorithm(t, rm, z.signer, z.domain)
+	if err := z.signer.SignZone(z.domain); err != nil {
+		t.Fatal(err)
+	}
+	records = parseSigned(t, z.outputPath(), z.domain)
+	assertAlgorithms(t, records, map[uint8]int{18: 2})
+	independentVerify(t, records, nil)
+	if zs.Rollover != nil || zs.HasParallelSigning() || zs.KSK.ID != pqKSK || zs.ZSK.ID != pqZSK {
+		t.Fatalf("final state = KSK %+v ZSK %+v parallel %v rollover %+v", zs.KSK, zs.ZSK, zs.HasParallelSigning(), zs.Rollover)
+	}
+
+	// The zone is an ordinary single-algorithm zone again: a classical pair
+	// can be added back beside it.
+	if err := rm.EnableParallelSigning(z.domain, "ED25519"); err != nil {
+		t.Fatalf("re-adding a classical parallel pair: %v", err)
+	}
+	if err := z.signer.SignZone(z.domain); err != nil {
+		t.Fatal(err)
+	}
+	records = parseSigned(t, z.outputPath(), z.domain)
+	assertAlgorithms(t, records, map[uint8]int{dns.ED25519: 2, 18: 2})
+	independentVerify(t, records, nil)
+}
+
+// A third algorithm still replaces only the primary pair and leaves the
+// permanent parallel pair where it is.
+func TestPermanentParallelSigning_AlgorithmRolloverToThirdAlgorithmKeepsParallelPair(t *testing.T) {
+	z, rm := parallelZone(t)
+	zs := z.state.GetZone(z.domain)
+	pqKSK, pqZSK := zs.ParallelKSK.ID, zs.ParallelZSK.ID
+	if err := rm.StartAlgorithmRollover(z.domain, "ECDSAP256SHA256"); err != nil {
+		t.Fatal(err)
+	}
+	if !zs.HasParallelSigning() || zs.ParallelKSK.ID != pqKSK || zs.ParallelZSK.ID != pqZSK {
+		t.Fatalf("parallel pair changed: KSK %+v ZSK %+v", zs.ParallelKSK, zs.ParallelZSK)
+	}
+	if zs.KSK.Algorithm != "ECDSAP256SHA256" || zs.Rollover.NewKeyID == pqKSK {
+		t.Fatalf("primary pair after the rollover start = %+v, rollover %+v", zs.KSK, zs.Rollover)
+	}
+	if err := z.signer.SignZone(z.domain); err != nil {
+		t.Fatal(err)
+	}
+	records := parseSigned(t, z.outputPath(), z.domain)
+	assertAlgorithms(t, records, map[uint8]int{dns.ED25519: 2, dns.ECDSAP256SHA256: 2, 18: 2})
+	independentVerify(t, records, nil)
+}
+
+// Adoption is one transaction like every other rollover start: nothing
+// changes when the record cannot be saved, and a crash between the saved
+// record and the activation of the live slots is repaired by the next sign.
+func TestPermanentParallelSigning_AdoptionIsOneTransaction(t *testing.T) {
+	t.Run("save fails", func(t *testing.T) {
+		z, rm := parallelZone(t)
+		zs := z.state.GetZone(z.domain)
+		kg := NewKeyGenerator(z.cfg)
+		classicalKSK, classicalZSK := zs.KSK.ID, zs.ZSK.ID
+		pqKSK, pqZSK := zs.ParallelKSK.ID, zs.ParallelZSK.ID
+		z.state.SetPath(filepath.Join(t.TempDir(), "missing", "state.json"))
+		if err := rm.StartAlgorithmRollover(z.domain, "MLDSA44"); err == nil {
+			t.Fatal("must fail when the rollover record cannot be saved")
+		}
+		if zs.Rollover != nil || zs.KSK.ID != classicalKSK || zs.ZSK.ID != classicalZSK ||
+			!zs.HasParallelSigning() || zs.ParallelKSK.ID != pqKSK || zs.ParallelZSK.ID != pqZSK {
+			t.Fatalf("in-memory state must be unchanged, got KSK %+v ZSK %+v parallel %+v/%+v rollover %+v",
+				zs.KSK, zs.ZSK, zs.ParallelKSK, zs.ParallelZSK, zs.Rollover)
+		}
+		if liveTag(t, kg, z.domain, "ksk") != classicalKSK || liveTag(t, kg, z.domain, "zsk") != classicalZSK {
+			t.Fatal("live keys must still be the classical pair")
+		}
+	})
+	for _, step := range []string{"activate:ksk", "activate-mid:ksk", "activate:zsk"} {
+		t.Run(step+" fails after record saved", func(t *testing.T) {
+			z, rm := parallelZone(t)
+			zs := z.state.GetZone(z.domain)
+			pqKSK, pqZSK := zs.ParallelKSK.ID, zs.ParallelZSK.ID
+			rm.failpoint = failAt(step)
+			if err := rm.StartAlgorithmRollover(z.domain, "MLDSA44"); err == nil {
+				t.Fatal("must report the injected activation fault")
+			}
+			st, err := statepkg.LoadState(z.cfg.StatePath())
+			if err != nil {
+				t.Fatal(err)
+			}
+			got := st.GetZone(z.domain)
+			if got.Rollover == nil || got.Rollover.Type != "algorithm" || got.KSK.ID != pqKSK || got.ZSK.ID != pqZSK || got.HasParallelSigning() {
+				t.Fatalf("the adoption record must be on disk, got KSK %+v ZSK %+v rollover %+v", got.KSK, got.ZSK, got.Rollover)
+			}
+			if err := NewSigner(z.cfg, st).SignZone(z.domain); err != nil {
+				t.Fatalf("signing after restart must activate the recorded pair: %v", err)
+			}
+			kg := NewKeyGenerator(z.cfg)
+			if liveTag(t, kg, z.domain, "ksk") != pqKSK || liveTag(t, kg, z.domain, "zsk") != pqZSK {
+				t.Fatal("the live key slots must hold the adopted pair after the repair")
+			}
+			records := parseSigned(t, z.outputPath(), z.domain)
+			assertAlgorithms(t, records, map[uint8]int{dns.ED25519: 2, 18: 2})
+			independentVerify(t, records, nil)
+		})
+	}
+}
+
+// The adopted keys have usually been served for a long time. When the
+// dual-signed generation is confirmed served, the rollover starts with the
+// propagation horizon the zone already remembers instead of asking the
+// operator to hold back a DS that may have been at the parent for months.
+// Without that proof it waits for a confirmed publication like any other
+// algorithm rollover.
+func TestPermanentParallelSigning_AdoptionPropagationHorizon(t *testing.T) {
+	t.Run("dual-signed generation confirmed served", func(t *testing.T) {
+		z, rm := parallelZone(t)
+		zs := z.state.GetZone(z.domain)
+		want := zs.DNSKEYCacheHorizon
+		if zs.RRSIGCacheHorizon.After(want) {
+			want = zs.RRSIGCacheHorizon
+		}
+		if want.IsZero() || zs.PendingPublication {
+			t.Fatalf("fixture: horizon %s pending %v", want, zs.PendingPublication)
+		}
+		if err := rm.StartAlgorithmRollover(z.domain, "MLDSA44"); err != nil {
+			t.Fatal(err)
+		}
+		if !zs.Rollover.PhaseHorizon.Equal(want) || zs.Rollover.PhaseFirstSigned.IsZero() {
+			t.Fatalf("phase horizon = %s (first signed %s), want the remembered cache horizon %s",
+				zs.Rollover.PhaseHorizon, zs.Rollover.PhaseFirstSigned, want)
+		}
+	})
+	t.Run("parallel keys not yet in a served generation", func(t *testing.T) {
+		z := newSemZone(t, "nsec", baseZone+"www IN A 192.0.2.10\n")
+		if err := z.signer.SignZone(z.domain); err != nil {
+			t.Fatal(err)
+		}
+		rm := NewRolloverManager(z.cfg, z.state)
+		if err := rm.EnableParallelSigning(z.domain, "MLDSA44"); err != nil {
+			t.Fatal(err)
+		}
+		// No sign since the pair was added: the served zone is single-signed.
+		if err := rm.StartAlgorithmRollover(z.domain, "MLDSA44"); err != nil {
+			t.Fatal(err)
+		}
+		zs := z.state.GetZone(z.domain)
+		if !zs.Rollover.PhaseHorizon.IsZero() {
+			t.Fatalf("phase horizon = %s, want it unset until a dual-signed generation is confirmed served", zs.Rollover.PhaseHorizon)
+		}
+		if ok, _ := rm.newKeysPropagated(zs, time.Now().Add(48*time.Hour)); ok {
+			t.Fatal("the DS set must not be allowed to change before the dual-signed zone is served")
+		}
+	})
+	t.Run("dual-signed generation written but not confirmed", func(t *testing.T) {
+		z, rm := parallelZone(t)
+		zs := z.state.GetZone(z.domain)
+		z.state.Mutate(func() { zs.PendingPublication = true })
+		if err := rm.StartAlgorithmRollover(z.domain, "MLDSA44"); err != nil {
+			t.Fatal(err)
+		}
+		if !zs.Rollover.PhaseHorizon.IsZero() {
+			t.Fatalf("phase horizon = %s, want it unset while publication is pending", zs.Rollover.PhaseHorizon)
+		}
+	})
+}

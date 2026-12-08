@@ -20,7 +20,11 @@ today and how to use it.
   and `rollover start --key-set parallel` rolls the second KSK. `parallel
   disable` removes its DS, waits out the observed parent DS TTL while both
   pairs keep signing, then retires the keys after the single-signed generation
-  is confirmed served.
+  is confirmed served. To retire the classical pair instead, `rollover
+  algorithm <zone> MLDSA44` adopts the existing parallel pair rather than
+  generating keys and retires the classical one by the ordinary algorithm
+  rollover, which removes the classical DS only after `rollover complete` has
+  seen the ML-DSA-44 DS at every parent server.
 - Validator: algorithm 18 is verified from the DS record to the answer. For a
   zone whose DS RRset names it, the result carries a `post_quantum` object (on
   the zone and on `record_validation`) saying whether the zone and the answer

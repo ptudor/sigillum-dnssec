@@ -1088,7 +1088,11 @@ func (rm *RolloverManager) StartAlgorithmRollover(domain, targetAlgorithm string
 		return fmt.Errorf("zone already using algorithm %s", targetAlgorithm)
 	}
 	if zoneState.ParallelKSK != nil && zoneState.ParallelKSK.Algorithm == targetAlgorithm {
-		return fmt.Errorf("algorithm %s is already the zone's permanent parallel algorithm; choose a distinct primary algorithm", targetAlgorithm)
+		// The zone already carries the target algorithm as its permanent
+		// parallel pair: make that pair the zone's pair and retire the
+		// current primary, instead of minting a second pair of the same
+		// algorithm.
+		return rm.adoptParallelPair(domain, zoneState)
 	}
 	oldKSKState := zoneState.KSK
 	oldZSKState := zoneState.ZSK
@@ -1162,6 +1166,117 @@ func (rm *RolloverManager) StartAlgorithmRollover(domain, targetAlgorithm string
 		return err
 	}
 	return rm.activateRecorded(domain, keyGen, "zsk", newZSK.ID)
+}
+
+// adoptParallelPair starts an algorithm rollover to the algorithm of the
+// zone's permanent parallel pair. That pair becomes the zone's pair and the
+// current primary pair becomes the rollover's old generation, so the ordinary
+// sequence (new DS at every parent server, old DS removed, parent DS TTL,
+// retirement) ends with the zone signed by the former parallel algorithm
+// alone. No key is generated: a DS already published for the parallel KSK
+// stays valid, and resolvers see the same four keys and both signatures until
+// the old pair is retired.
+//
+// It is the same transaction as any other rollover start (RA6X-002). The
+// primary pair gets verified tag-named copies, which the rollover signing
+// path loads by ID, before the single record naming all four generations is
+// saved; the live slots change only after that save, and a failure or crash
+// in between is repaired by the next signing run from the tag-named copies
+// the parallel pair has always lived in.
+func (rm *RolloverManager) adoptParallelPair(domain string, zoneState *statepkg.ZoneState) error {
+	if !zoneState.HasParallelSigning() || zoneState.ParallelZSK.Algorithm != zoneState.ParallelKSK.Algorithm {
+		return fmt.Errorf("zone %s has an incomplete or mismatched permanent parallel pair; repair that state before rolling to its algorithm", domain)
+	}
+	oldKSKState, oldZSKState := zoneState.KSK, zoneState.ZSK
+	newKSKState, newZSKState := zoneState.ParallelKSK, zoneState.ParallelZSK
+	oldAlgorithm, newAlgorithm := oldKSKState.Algorithm, newKSKState.Algorithm
+
+	slog.Info("[ROLLOVER] Starting algorithm rollover to the zone's permanent parallel pair",
+		"domain", domain,
+		"old_algorithm", oldAlgorithm,
+		"new_algorithm", newAlgorithm,
+		"new_ksk_id", newKSKState.ID,
+		"new_zsk_id", newZSKState.ID)
+
+	if err := rm.BackupKey(domain, "ksk", oldKSKState.ID); err != nil {
+		return fmt.Errorf("backing up old KSK before algorithm rollover: %w", err)
+	}
+	if err := rm.BackupKey(domain, "zsk", oldZSKState.ID); err != nil {
+		return fmt.Errorf("backing up old ZSK before algorithm rollover: %w", err)
+	}
+	keyGen := rm.keyGen()
+	if _, _, err := keyGen.LoadKeyPairByID(domain, "ksk", newKSKState.ID); err != nil {
+		return fmt.Errorf("verifying parallel KSK before making it the zone's KSK: %w", err)
+	}
+	if _, _, err := keyGen.LoadKeyPairByID(domain, "zsk", newZSKState.ID); err != nil {
+		return fmt.Errorf("verifying parallel ZSK before making it the zone's ZSK: %w", err)
+	}
+
+	// The adopted keys are usually long served. When the generation confirmed
+	// served was signed after both existed, it carries them and their
+	// signatures, and the zone's cache horizons already bound every resolver
+	// still holding an earlier generation (RA6X-027): that is this rollover's
+	// propagation horizon. Otherwise it is stamped from the next confirmed
+	// publication, as for newly generated keys.
+	var firstServed, horizon time.Time
+	newestKey := newKSKState.Created
+	if newZSKState.Created.After(newestKey) {
+		newestKey = newZSKState.Created
+	}
+	if !newKSKState.Created.IsZero() && !newZSKState.Created.IsZero() &&
+		!zoneState.PendingPublication && zoneState.PublishedSince(newestKey) {
+		firstServed = zoneState.PublishedAt
+		horizon = zoneState.DNSKEYCacheHorizon
+		if zoneState.RRSIGCacheHorizon.After(horizon) {
+			horizon = zoneState.RRSIGCacheHorizon
+		}
+	}
+
+	oldForceResign := zoneState.ForceResign
+	rm.state.Mutate(func() {
+		zoneState.Rollover = &statepkg.RolloverState{
+			Type:             "algorithm",
+			State:            statepkg.AlgoRolloverStateDSAddWait,
+			OldKeyID:         oldKSKState.ID,
+			NewKeyID:         newKSKState.ID,
+			OldZSKID:         oldZSKState.ID,
+			NewZSKID:         newZSKState.ID,
+			OldAlgorithm:     oldAlgorithm,
+			NewAlgorithm:     newAlgorithm,
+			Started:          time.Now().UTC(),
+			PhaseFirstSigned: firstServed,
+			PhaseHorizon:     horizon,
+			Action: fmt.Sprintf("The zone's existing %s pair is now its primary pair and both algorithms keep signing; "+
+				"once the DS for %s KSK %d is at every parent server run: sigillum-signer rollover complete %s",
+				newAlgorithm, newAlgorithm, newKSKState.ID, domain),
+		}
+		zoneState.KSK = newKSKState
+		zoneState.ZSK = newZSKState
+		zoneState.ParallelKSK = nil
+		zoneState.ParallelZSK = nil
+		zoneState.ForceResign = true
+	})
+
+	metrics.RecordRolloverOperation(domain, "algorithm", "start")
+	if err := rm.state.Save(); err != nil {
+		if !fsutil.IsCommitted(err) {
+			rm.state.Mutate(func() {
+				zoneState.KSK = oldKSKState
+				zoneState.ZSK = oldZSKState
+				zoneState.ParallelKSK = newKSKState
+				zoneState.ParallelZSK = newZSKState
+				zoneState.Rollover = nil
+				zoneState.ForceResign = oldForceResign
+			})
+			return fmt.Errorf("saving algorithm rollover state (no key was changed; both pairs keep signing): %w", err)
+		}
+		slog.Warn("[ROLLOVER] rollover state saved but its durability across power loss is uncertain", "domain", domain, "error", err)
+	}
+
+	if err := rm.activateRecorded(domain, keyGen, "ksk", newKSKState.ID); err != nil {
+		return err
+	}
+	return rm.activateRecorded(domain, keyGen, "zsk", newZSKState.ID)
 }
 
 // CompleteAlgorithmRollover moves an algorithm rollover from

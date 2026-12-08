@@ -5,6 +5,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/miekg/dns"
 	"github.com/ptudor/sigillum-dnssec/signer/internal/dnssectest"
 	signerpkg "github.com/ptudor/sigillum-dnssec/signer/internal/signer"
 	statepkg "github.com/ptudor/sigillum-dnssec/signer/internal/state"
@@ -198,5 +199,74 @@ func TestBuildDSSet_PermanentParallelAndTargetedKSKRollover(t *testing.T) {
 	}
 	if got := tags(); len(got) != 1 || !got[primaryTag] {
 		t.Fatalf("parallel-disable desired DS set = %v, want only primary tag %d", got, primaryTag)
+	}
+}
+
+// Rolling a dual-signed zone to its parallel algorithm adopts the existing
+// pair. The desired DS set must not move when that starts — both DS records
+// stay, exactly as in the steady state — and becomes the adopted KSK's DS
+// alone only in the old-DS-removal phase, once the keys have propagated.
+func TestBuildDSSet_AlgorithmRolloverAdoptingParallelPair(t *testing.T) {
+	dir := t.TempDir()
+	cfg := dnssectest.Config(t, dir)
+	cfg.Registrar.DigestTypeVal = 2
+	if err := signerpkg.EnsureDir(cfg.KeysDir()); err != nil {
+		t.Fatal(err)
+	}
+	domain := "adopt.example"
+	kg := signerpkg.NewKeyGenerator(cfg)
+	ksk, err := kg.GenerateKSK(domain)
+	if err != nil {
+		t.Fatal(err)
+	}
+	zsk, err := kg.GenerateZSK(domain)
+	if err != nil {
+		t.Fatal(err)
+	}
+	state := statepkg.NewState(filepath.Join(dir, "state.json"))
+	state.SetZone(domain, &statepkg.ZoneState{Path: "/z", KSK: ksk, ZSK: zsk})
+	rm := signerpkg.NewRolloverManager(cfg, state)
+	if err := rm.EnableParallelSigning(domain, "MLDSA44"); err != nil {
+		t.Fatal(err)
+	}
+	zs := state.GetZone(domain)
+	classicalTag, pqTag := zs.KSK.ID, zs.ParallelKSK.ID
+
+	algorithms := func() map[uint16]uint8 {
+		set, err := BuildDSSet(cfg, state, domain)
+		if err != nil {
+			t.Fatal(err)
+		}
+		out := map[uint16]uint8{}
+		for _, ds := range set {
+			out[ds.KeyTag] = ds.Algorithm
+		}
+		return out
+	}
+	both := func(phase string) {
+		t.Helper()
+		if got := algorithms(); len(got) != 2 || got[classicalTag] != dns.ED25519 || got[pqTag] != 18 {
+			t.Fatalf("%s: DS set = %v, want ED25519 tag %d and MLDSA44 tag %d", phase, got, classicalTag, pqTag)
+		}
+	}
+	both("steady state")
+
+	if err := rm.StartAlgorithmRollover(domain, "MLDSA44"); err != nil {
+		t.Fatal(err)
+	}
+	both(statepkg.AlgoRolloverStateDSAddWait)
+	state.Mutate(func() { zs.Rollover.State = statepkg.AlgoRolloverStateDSPropagation })
+	both(statepkg.AlgoRolloverStateDSPropagation)
+
+	for _, phase := range []string{statepkg.AlgoRolloverStateOldDSRemoval, statepkg.AlgoRolloverStateRetiring} {
+		state.Mutate(func() {
+			zs.Rollover.State = phase
+			zs.Rollover.PhaseHorizon = time.Now().Add(time.Hour)
+		})
+		both(phase + " before propagation")
+		state.Mutate(func() { zs.Rollover.PhaseHorizon = time.Now().Add(-time.Second) })
+		if got := algorithms(); len(got) != 1 || got[pqTag] != 18 {
+			t.Fatalf("%s after propagation: DS set = %v, want only MLDSA44 tag %d", phase, got, pqTag)
+		}
 	}
 }
