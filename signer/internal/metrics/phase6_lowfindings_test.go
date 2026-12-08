@@ -68,3 +68,43 @@ func TestR021_RolloverMetricsNoStaleType(t *testing.T) {
 		t.Fatalf("after nil: expected all zero, got ksk=%v zsk=%v algorithm=%v", gauge("ksk"), gauge("zsk"), gauge("algorithm"))
 	}
 }
+
+// The same rule covers the removal of a permanent parallel pair: once that
+// transition ends, its series returns to 0 rather than reporting a rollover
+// that is no longer running.
+func TestR021_ParallelRemovalMetricIsCleared(t *testing.T) {
+	const domain = "r021-parallel.example"
+	st := statepkg.NewState("/tmp/does-not-matter")
+
+	gauge := func(rtype string) float64 {
+		m := &dto.Metric{}
+		g, err := rolloversInProgress.GetMetricWithLabelValues(domain, rtype)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := g.(prometheus.Metric).Write(m); err != nil {
+			t.Fatal(err)
+		}
+		return m.GetGauge().GetValue()
+	}
+
+	st.SetZone(domain, &statepkg.ZoneState{Rollover: &statepkg.RolloverState{Type: "parallel"}})
+	UpdateZoneMetrics(st)
+	if gauge("parallel") != 1 {
+		t.Fatalf("during parallel removal: parallel=%v, want 1", gauge("parallel"))
+	}
+
+	st.UpdateZone(domain, func(zs *statepkg.ZoneState) { zs.Rollover = nil })
+	UpdateZoneMetrics(st)
+	if gauge("parallel") != 0 {
+		t.Fatalf("after parallel removal completed: parallel=%v, want 0", gauge("parallel"))
+	}
+
+	// A ZSK rollover that starts right after the removal ends must be the only
+	// series at 1.
+	st.UpdateZone(domain, func(zs *statepkg.ZoneState) { zs.Rollover = &statepkg.RolloverState{Type: "zsk"} })
+	UpdateZoneMetrics(st)
+	if gauge("zsk") != 1 || gauge("parallel") != 0 {
+		t.Fatalf("after zsk start: zsk=%v parallel=%v, want 1 and 0", gauge("zsk"), gauge("parallel"))
+	}
+}

@@ -212,10 +212,11 @@ func UpdateZoneMetrics(state *statepkg.State, configured ...string) {
 		// domain on every refresh, THEN set the single current type — otherwise a
 		// direct type→type transition (e.g. ksk → algorithm) between scrapes leaves
 		// the previous type's series stuck at 1 indefinitely, producing contradictory
-		// alerts/dashboards.
-		rolloversInProgress.WithLabelValues(domain, "ksk").Set(0)
-		rolloversInProgress.WithLabelValues(domain, "zsk").Set(0)
-		rolloversInProgress.WithLabelValues(domain, "algorithm").Set(0)
+		// alerts/dashboards. "parallel" is the removal of a permanent second
+		// pair; without it here the series stays at 1 after that removal ends.
+		for _, rolloverType := range []string{"ksk", "zsk", "algorithm", "parallel"} {
+			rolloversInProgress.WithLabelValues(domain, rolloverType).Set(0)
+		}
 		if zone.Rollover != nil {
 			rolloversInProgress.WithLabelValues(domain, zone.Rollover.Type).Set(1)
 		}
