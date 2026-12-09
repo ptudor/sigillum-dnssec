@@ -291,12 +291,14 @@ primary trust path remains in place and the second DS is optional.
    ML-DSA-44 keys the DNSKEY answer is about 5 KB; during a key rollover it
    is between 6 and 9 KB.
 2. **The parent.** Ask your registrar whether it accepts a DS record with
-   algorithm 18. Dynadot's REST v2 API requires textual enum values for DNSSEC
-   writes, but its documentation does not list an algorithm 18 value. The
-   integration tries `mldsa44`, an experimental spelling derived from the IANA
-   mnemonic rather than a documented Dynadot value. Whether Dynadot accepts it
-   has not been tested. Rejection records an optional parallel DS as withheld
-   and never interrupts signing or the primary trust path.
+   algorithm 18. As tested on 2026-12-09 UTC, Dynadot's control panel does not
+   offer algorithm 18. Its REST v2 API requires textual enum values for DNSSEC
+   writes but does not document one for algorithm 18; full-shape requests with
+   both IANA-mnemonic spellings, `mldsa44` and `MLDSA44`, returned HTTP 400
+   (`The required parameter algorithm is missing.`). The integration retains
+   lowercase `mldsa44` as an experimental future-compatibility probe. Until
+   Dynadot adds support, rejection records the optional parallel DS as
+   withheld and never interrupts signing or the primary trust path.
 3. **Resolvers.** Parallel signing preserves the classical path, but a normal
    validator accepts either valid algorithm. Decide whether monitoring both
    paths is sufficient or whether your validating policy must require the

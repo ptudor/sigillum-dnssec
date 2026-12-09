@@ -542,8 +542,10 @@ type dynadotSetDNSSECBody struct {
 // The REST v2 API documents enum names, not IANA numbers, for writes. GET
 // responses use yet another representation (for example "ED25519 (15)"),
 // which GetDS already accepts. The API documentation does not yet list an enum
-// for algorithm 18. "mldsa44" is an experimental spelling derived from its
-// IANA mnemonic, not a documented Dynadot value; rejection leaves an optional
+// for algorithm 18. On 2026-12-09 UTC the control panel omitted algorithm 18,
+// and the production API rejected both "mldsa44" and "MLDSA44" with
+// "The required parameter algorithm is missing." Lowercase "mldsa44" remains
+// an experimental future-compatibility probe; rejection leaves an optional
 // parallel DS withheld without affecting signing or the primary trust path.
 var dynadotAlgorithmValues = map[uint8]string{
 	1:   "rsa_md5",

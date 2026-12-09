@@ -15,10 +15,13 @@ today and how to use it.
   what the algorithm asks of the zone's nameservers, parent and resolvers.
 - Signer: Dynadot DNSSEC writes use the textual enum values required by the
   REST v2 API (`ed25519`, `sha256`, and their peers), rather than IANA numbers
-  that the live API reports as a missing algorithm. The API does not document
-  an algorithm 18 enum; `mldsa44` is an experimental spelling derived from the
-  IANA mnemonic. Rejection follows the existing optional parallel-DS
-  withholding path.
+  that the live API reports as a missing algorithm. As tested on 2026-12-09
+  UTC, the control panel omits algorithm 18 and full-shape API requests using
+  either IANA-mnemonic spelling, `mldsa44` or `MLDSA44`, both return HTTP 400
+  (`The required parameter algorithm is missing.`). The integration retains
+  lowercase `mldsa44` as an experimental future-compatibility probe; the
+  current rejection follows the existing optional parallel-DS withholding
+  path.
 - Signer: `add --algorithm <name>` persists a per-zone algorithm override, so
   an ML-DSA-44-only test child does not change the global default. `add` and
   `import` also preflight the directory-level create/remove access required
